@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""SmartInstaller v0.5 LAB: consultas de leitura a TVs na rede autorizada."""
+"""SmartInstaller v0.6 LAB: consultas de leitura a TVs na rede autorizada."""
 import ctypes as C
 import ipaddress as I
 import json
 import socket
 import sys
+import argparse
 import time
 import struct
 import errno
@@ -119,13 +120,14 @@ def identify(protocol, raw):
         return None
 
 
-PROBES = [('Roku ECP',8060,'/query/device-info'), ('Philips JointSpace',1925,'/6/system'), ('Samsung API',8001,'/api/v2/'), ('Philips JointSpace',1925,'/system')]
+PROBES = [('Philips JointSpace',1925,'/6/system'), ('Samsung API',8001,'/api/v2/'), ('Philips JointSpace',1925,'/system')]
 
 
 # Consultas UDP de descoberta, sem autenticação ou alterações no equipamento.
 SERVICES = ('_googlecast._tcp.local', '_androidtvremote2._tcp.local',
             '_androidtvremote._tcp.local', '_airplay._tcp.local',
-            '_mediaremotetv._tcp.local', '_roku._tcp.local')
+            '_mediaremotetv._tcp.local', '_roku._tcp.local',
+            '_adb._tcp.local', '_adb-tls-connect._tcp.local')
 CASE_SEMP = 'L43S3900FS'
 CASE_PHILIPS = 'TPM187L_048.003.098.001'
 
@@ -196,12 +198,15 @@ def ssdp_location(data, sender, net):
             if ':' in line:
                 k, v = line.split(':', 1)
                 headers[k.lower().strip()] = v.strip()
+        # Roku anuncia ECP por SSDP; não enviar comandos ECP de terceiros.
+        if headers.get('st','').lower() == 'roku:ecp' and I.IPv4Address(sender) in net:
+            return 0, 'roku:ecp'
         u = urlsplit(headers.get('location', ''))
         # Não seguir URLs externas, redirecionamentos ou outro equipamento.
         if u.scheme != 'http' or u.hostname != sender or u.username or u.password or u.fragment or I.IPv4Address(sender) not in net:
             return None
         port = u.port or 80
-        if not 1 <= port <= 65535 or len(u.path + u.query) > 1024:
+        if not 1 <= port <= 65535 or port == 8060 or len(u.path + u.query) > 1024:
             return None
         return port, (u.path or '/') + ('?' + u.query if u.query else '')
     except (ValueError, UnicodeError):
@@ -218,7 +223,7 @@ def multicast(net, own, mode):
             s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(str(own)))
             s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1 if mode == 'SSDP' else 255)
             if mode == 'SSDP':
-                for target in ('ssdp:all', 'urn:schemas-upnp-org:device:MediaRenderer:1'):
+                for target in ('ssdp:all', 'urn:schemas-upnp-org:device:MediaRenderer:1', 'urn:dial-multiscreen-org:service:dial:1', 'roku:ecp'):
                     msg = 'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 2\r\nST: ' + target + '\r\n\r\n'
                     s.sendto(msg.encode('ascii'), (group, port))
             else:
@@ -282,13 +287,19 @@ def probe(ip, locations=(), services=()):
         evidence.add('SSDP')
     for service in services:
         evidence.add('mDNS ' + service)
+    if (0, 'roku:ecp') in locations:
+        return ip, [('SSDP', 'Roku (anúncio)', 'Não informado', 'Não informado', 'Roku OS (indício)')], sorted(evidence), stats
+    if any(s.startswith(('_adb.', '_adb-tls-connect.', '_androidtvremote')) for s in services):
+        evidence.add('Candidato Android/Android TV; confirmar por ADB já autorizado no computador')
+    if '_googlecast._tcp.local' in services:
+        evidence.add('Google Cast anunciado; pode ser TV, box ou outro receptor')
     for protocol, port, path in PROBES:
         body, status = get(ip, port, path)
         stats[status] += 1
         if status.startswith('HTTP_'):
             evidence.add('%s %s' % (protocol, status))
         elif status == 'recusada':
-            evidence.add('TCP %s recusada (indício)' % port)
+            pass  # Recusa isolada não é identidade nem prova suficiente de host ativo.
         info = identify(protocol, body)
         if info:
             identities.append((protocol, *info))
@@ -302,21 +313,35 @@ def probe(ip, locations=(), services=()):
             identities.append(('UPnP', maker, model, 'Não informado', kind))
     # Conexão TCP apenas, sem enviar payload, para serviços comuns.
     if not identities:
-        for port in (80, 443, 8008, 8009):
+        for port in (80, 443, 8008, 8009, 5555):
             try:
                 with socket.create_connection((ip, port), timeout=.65):
                     evidence.add('TCP %s aberto' % port)
                     stats['tcp_aberto'] += 1
+                    if port == 5555:
+                        evidence.add('Possível ADB legado; porta aberta não confirma Android. Nenhuma conexão de depuração iniciada.')
             except OSError as exc:
                 status = error_kind(exc)
                 stats['tcp_' + status] += 1
-                if status == 'recusada':
-                    evidence.add('TCP %s recusada (indício)' % port)
+                # Recusas ficam somente no resumo, não na lista de identificações.
     return ip, identities, sorted(evidence), stats
 
 
 def main():
-    print('SmartInstaller v0.5 LAB — descoberta e diagnóstico (somente leitura)')
+    parser = argparse.ArgumentParser(description='SmartInstaller: descoberta na rede privada autorizada')
+    parser.add_argument('--target', help='Consultar somente um IPv4 da faixa autorizada')
+    parser.add_argument('--self-test', action='store_true')
+    args = parser.parse_args()
+    if args.self_test:
+        assert compatibility('SEMP TCL', CASE_SEMP, '000048', '').startswith('Caso 003')
+        assert compatibility('Philips', '', CASE_PHILIPS, '').startswith('Caso 001')
+        assert dns_query('_googlecast._tcp.local', 100).startswith(struct.pack('!H',100))
+        net = I.IPv4Network('192.168.1.0/24')
+        assert ssdp_location(b'HTTP/1.1 200 OK\r\nST: roku:ecp\r\n\r\n','192.168.1.2',net) == (0,'roku:ecp')
+        assert ssdp_location(b'HTTP/1.1 200 OK\r\nLOCATION: http://8.8.8.8/x\r\n\r\n','192.168.1.2',net) is None
+        print('5 verificações de lógica aprovadas (sem rede).')
+        return
+    print('SmartInstaller v0.6 LAB — descoberta e diagnóstico (somente leitura)')
     print('Conecte-se à rede privada autorizada. Sem VPN durante o teste.')
     detected = wifi()
     if detected:
@@ -332,19 +357,30 @@ def main():
     except ValueError as e:
         print('Configuração inválida:', e)
         return
-    print('Faixa consultada:', net)
+    target = None
+    if args.target:
+        try:
+            target = I.IPv4Address(args.target)
+            if target not in net or target == own or target in (net.network_address, net.broadcast_address):
+                raise ValueError('Alvo fora dos hosts autorizados.')
+        except ValueError as exc:
+            print('Alvo inválido:', exc); return
+    print('Faixa consultada:', net, '| alvo:', target or 'todos os hosts')
     if input('Possui autorização para esta faixa? Digite SIM: ').strip().upper() != 'SIM':
         print('Cancelado.')
         return
     print('Descoberta SSDP e mDNS (experimental no iOS)...', flush=True)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        a = pool.submit(multicast, net, own, 'SSDP')
-        b = pool.submit(multicast, net, own, 'mDNS')
-        ssdp, ss = a.result()
-        mdns, ms = b.result()
+    if target:
+        ssdp, mdns, ss, ms = {}, {}, {'omitido':'alvo único'}, {'omitido':'alvo único'}
+    else:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(multicast, net, own, 'SSDP')
+            b = pool.submit(multicast, net, own, 'mDNS')
+            ssdp, ss = a.result()
+            mdns, ms = b.result()
     print('SSDP:', dict(ss), '| mDNS:', dict(ms), flush=True)
     print('Sem resposta multicast pode indicar restrição do iOS ou da rede; prosseguindo por TCP.')
-    hosts = [h for h in net.hosts() if h != own]
+    hosts = [target] if target else [h for h in net.hosts() if h != own]
     stats, results = Counter(), []
     with ThreadPoolExecutor(max_workers=12) as pool:
         jobs = [pool.submit(probe, h, ssdp.get(str(h), ()), mdns.get(str(h), ())) for h in hosts]
@@ -365,10 +401,10 @@ def main():
                 stats['falha_' + type(exc).__name__] += 1
             if i % 20 == 0 or i == len(hosts):
                 print('Consultados: %d/%d' % (i, len(hosts)), flush=True)
-    print('\nEndereços com identidade via API/UPnP:', sum(bool(x[1]) for x in results))
+    print('\nEndereços com identidade ou anúncio via API/UPnP/SSDP:', sum(bool(x[1]) for x in results))
     print('Endereços com respostas sem identidade:', sum(not x[1] for x in results))
     print('Resumo de consultas:', dict(stats))
-    print('Recusa TCP é indício, não prova de equipamento ativo; UPnP/mDNS não garantem que seja TV.')
+    print('Recusas TCP isoladas ficam no resumo. UPnP/mDNS e portas abertas não garantem que seja TV ou box.')
     print('Ausência de resposta não prova ausência da TV nem incompatibilidade. Nenhum dado foi enviado ou salvo pelo scanner.')
 
 
