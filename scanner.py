@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""SmartInstaller v0.4 LAB: consultas de leitura a TVs na rede autorizada."""
+"""SmartInstaller v0.5 LAB: consultas de leitura a TVs na rede autorizada."""
 import ctypes as C
 import ipaddress as I
 import json
 import socket
 import sys
+import time
+import struct
+import errno
+from collections import Counter
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHandler
 
 
@@ -60,16 +66,29 @@ def scope(ip, mask):
     return net, interface.ip
 
 
+def error_kind(exc):
+    reason = getattr(exc, 'reason', exc)
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return 'timeout'
+    if isinstance(reason, ConnectionRefusedError) or getattr(reason, 'errno', None) == errno.ECONNREFUSED:
+        return 'recusada'
+    if isinstance(reason, PermissionError) or getattr(reason, 'errno', None) in (errno.EPERM, errno.EACCES):
+        return 'permissao'
+    return 'erro_' + type(reason).__name__
+
+
 def get(ip, port, path):
     try:
         opener = build_opener(ProxyHandler({}), NoRedirect())
         with opener.open(Request('http://%s:%s%s' % (ip, port, path), headers={'Accept':'application/json, application/xml, text/xml'}), timeout=1.2) as r:
             data = r.read(65537)
             if len(data) <= 65536:
-                return data.decode('utf-8', errors='replace')
-    except Exception:
-        pass
-    return ''
+                return data.decode('utf-8', errors='replace'), 'HTTP_' + str(r.status)
+            return '', 'HTTP_resposta_grande'
+    except HTTPError as e:
+        return '', 'HTTP_' + str(e.code)
+    except Exception as e:
+        return '', error_kind(e)
 
 
 def clean(v):
@@ -103,17 +122,202 @@ def identify(protocol, raw):
 PROBES = [('Roku ECP',8060,'/query/device-info'), ('Philips JointSpace',1925,'/6/system'), ('Samsung API',8001,'/api/v2/'), ('Philips JointSpace',1925,'/system')]
 
 
-def probe(ip):
-    for protocol, port, path in PROBES:
-        info = identify(protocol, get(ip,port,path))
-        if info:
-            return (str(ip), protocol, *info)
+# Consultas UDP de descoberta, sem autenticação ou alterações no equipamento.
+SERVICES = ('_googlecast._tcp.local', '_androidtvremote2._tcp.local',
+            '_androidtvremote._tcp.local', '_airplay._tcp.local',
+            '_mediaremotetv._tcp.local', '_roku._tcp.local')
+CASE_SEMP = 'L43S3900FS'
+CASE_PHILIPS = 'TPM187L_048.003.098.001'
+
+
+def dns_name(name):
+    return b''.join(bytes([len(x)]) + x.encode('ascii') for x in name.split('.')) + b'\0'
+
+
+def dns_query(name, ident):
+    return struct.pack('!6H', ident, 0, 1, 0, 0, 0) + dns_name(name) + struct.pack('!HH', 12, 1)
+
+
+def read_dns_name(data, pos):
+    labels, seen, end = [], set(), None
+    while True:
+        if pos >= len(data) or pos in seen or len(seen) > 128:
+            raise ValueError('Nome DNS inválido')
+        seen.add(pos)
+        size = data[pos]
+        if size & 0xc0 == 0xc0:
+            if pos + 1 >= len(data):
+                raise ValueError('Ponteiro DNS incompleto')
+            if end is None:
+                end = pos + 2
+            pos = ((size & 63) << 8) | data[pos + 1]
+        elif size == 0:
+            return '.'.join(labels).lower(), end if end is not None else pos + 1
+        else:
+            if size > 63 or pos + size + 1 > len(data):
+                raise ValueError('Rótulo DNS inválido')
+            labels.append(data[pos+1:pos+1+size].decode('ascii', 'replace'))
+            pos += size + 1
+
+
+def mdns_service(data, queries):
+    try:
+        ident, flags, qd, an, ns, ar = struct.unpack_from('!6H', data)
+        service = queries.get(ident)
+        if not service or not flags & 0x8000 or flags & 0x000f or qd != 1 or not an or an > 100:
+            return None
+        name, pos = read_dns_name(data, 12)
+        if name != service or struct.unpack_from('!HH', data, pos) != (12, 1):
+            return None
+        pos += 4
+        for _ in range(an):
+            name, pos = read_dns_name(data, pos)
+            typ, cls, ttl, length = struct.unpack_from('!HHIH', data, pos)
+            pos += 10
+            if pos + length > len(data):
+                return None
+            if name == service and typ == 12 and cls & 0x7fff == 1 and ttl:
+                target, end = read_dns_name(data, pos)
+                if end <= pos + length and target.endswith('.' + service):
+                    return service
+            pos += length
+    except (ValueError, struct.error, UnicodeError):
+        pass
     return None
 
 
+def ssdp_location(data, sender, net):
+    try:
+        lines = data.decode('iso-8859-1').splitlines()
+        if not lines or not lines[0].startswith('HTTP/1.1 200'):
+            return None
+        headers = {}
+        for line in lines[1:]:
+            if ':' in line:
+                k, v = line.split(':', 1)
+                headers[k.lower().strip()] = v.strip()
+        u = urlsplit(headers.get('location', ''))
+        # Não seguir URLs externas, redirecionamentos ou outro equipamento.
+        if u.scheme != 'http' or u.hostname != sender or u.username or u.password or u.fragment or I.IPv4Address(sender) not in net:
+            return None
+        port = u.port or 80
+        if not 1 <= port <= 65535 or len(u.path + u.query) > 1024:
+            return None
+        return port, (u.path or '/') + ('?' + u.query if u.query else '')
+    except (ValueError, UnicodeError):
+        return None
+
+
+def multicast(net, own, mode):
+    hits, stats = {}, Counter()
+    group, port = ('239.255.255.250', 1900) if mode == 'SSDP' else ('224.0.0.251', 5353)
+    queries = {100+i: name for i, name in enumerate(SERVICES)}
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind((str(own), 0))
+            s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(str(own)))
+            s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1 if mode == 'SSDP' else 255)
+            if mode == 'SSDP':
+                for target in ('ssdp:all', 'urn:schemas-upnp-org:device:MediaRenderer:1'):
+                    msg = 'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 2\r\nST: ' + target + '\r\n\r\n'
+                    s.sendto(msg.encode('ascii'), (group, port))
+            else:
+                for ident, name in queries.items():
+                    s.sendto(dns_query(name, ident), (group, port))
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                s.settimeout(max(.01, deadline - time.monotonic()))
+                try:
+                    data, addr = s.recvfrom(16384)
+                except socket.timeout:
+                    break
+                ip = addr[0]
+                if I.IPv4Address(ip) not in net or ip == str(own):
+                    continue
+                if mode == 'SSDP':
+                    loc = ssdp_location(data, ip, net)
+                    if loc:
+                        hits.setdefault(ip, set()).add(loc)
+                elif addr[1] == 5353:
+                    service = mdns_service(data, queries)
+                    if service:
+                        hits.setdefault(ip, set()).add(service)
+        stats['respondentes'] = len(hits)
+    except OSError as e:
+        stats[error_kind(e)] += 1
+    return hits, stats
+
+
+def upnp_info(raw):
+    if not raw or '<!DOCTYPE' in raw.upper() or '<!ENTITY' in raw.upper():
+        return None
+    try:
+        root = ET.fromstring(raw)
+        for node in root.iter():
+            if node.tag.rsplit('}', 1)[-1] != 'device':
+                continue
+            fields = {el.tag.rsplit('}',1)[-1]: el.text or '' for el in node}
+            model = fields.get('modelNumber') or fields.get('modelName')
+            maker = fields.get('manufacturer')
+            if maker or model:
+                yield (clean(maker), clean(model), clean(fields.get('deviceType')))
+    except ET.ParseError:
+        return
+
+
+def compatibility(brand, model, version, platform):
+    if model.upper() == CASE_SEMP and any(x in brand.lower() for x in ('semp','tcl')):
+        return 'Caso 003: sem instalação de novos apps suportada; indicar TV Box oficialmente compatível com SKY+.'
+    if version.upper() == CASE_PHILIPS and 'philips' in brand.lower():
+        return 'Caso 001: firmware semelhante; sem solução nativa validada naquele teste. Confirmar modelo.'
+    if 'roku' in platform.lower():
+        return 'Roku: verificar SKY+ na loja oficial e testar reprodução. Caso 002 valida descoberta, não compatibilidade.'
+    return 'Compatibilidade não determinada; confirmar plataforma, loja oficial e reprodução.'
+
+
+def probe(ip, locations=(), services=()):
+    ip = str(ip)
+    stats, evidence, identities = Counter(), set(), []
+    if locations:
+        evidence.add('SSDP')
+    for service in services:
+        evidence.add('mDNS ' + service)
+    for protocol, port, path in PROBES:
+        body, status = get(ip, port, path)
+        stats[status] += 1
+        if status.startswith('HTTP_'):
+            evidence.add('%s %s' % (protocol, status))
+        elif status == 'recusada':
+            evidence.add('TCP %s recusada (indício)' % port)
+        info = identify(protocol, body)
+        if info:
+            identities.append((protocol, *info))
+            break
+        elif body:
+            stats['resposta_nao_reconhecida'] += 1
+    for port, path in sorted(locations)[:3]:
+        body, status = get(ip, port, path)
+        stats['SSDP_' + status] += 1
+        for maker, model, kind in upnp_info(body) or ():
+            identities.append(('UPnP', maker, model, 'Não informado', kind))
+    # Conexão TCP apenas, sem enviar payload, para serviços comuns.
+    if not identities:
+        for port in (80, 443, 8008, 8009):
+            try:
+                with socket.create_connection((ip, port), timeout=.65):
+                    evidence.add('TCP %s aberto' % port)
+                    stats['tcp_aberto'] += 1
+            except OSError as exc:
+                status = error_kind(exc)
+                stats['tcp_' + status] += 1
+                if status == 'recusada':
+                    evidence.add('TCP %s recusada (indício)' % port)
+    return ip, identities, sorted(evidence), stats
+
+
 def main():
-    print('SmartInstaller v0.4 LAB — scanner de TVs (somente leitura)')
-    print('Conecte-se ao Wi-Fi autorizado. Não use VPN durante o teste.')
+    print('SmartInstaller v0.5 LAB — descoberta e diagnóstico (somente leitura)')
+    print('Conecte-se à rede privada autorizada. Sem VPN durante o teste.')
     detected = wifi()
     if detected:
         print('Wi-Fi detectado:', *detected)
@@ -122,30 +326,50 @@ def main():
     ip = input('IP do iPhone' + (' ['+detected[0]+']' if detected else '') + ': ').strip() or (detected[0] if detected else '')
     mask = input('Máscara' + (' ['+detected[1]+']' if detected else '') + ': ').strip() or (detected[1] if detected else '')
     try:
-        net, own = scope(ip,mask)
+        net, own = scope(ip, mask)
+        if detected and (str(own) != detected[0] or net != scope(*detected)[0]):
+            raise ValueError('A faixa informada não corresponde ao Wi-Fi detectado.')
     except ValueError as e:
-        print('Configuração inválida:', e); return
-    print('Faixa consultada:', net, '— apenas APIs Roku, Philips e Samsung.')
+        print('Configuração inválida:', e)
+        return
+    print('Faixa consultada:', net)
     if input('Possui autorização para esta faixa? Digite SIM: ').strip().upper() != 'SIM':
-        print('Cancelado.'); return
+        print('Cancelado.')
+        return
+    print('Descoberta SSDP e mDNS (experimental no iOS)...', flush=True)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a = pool.submit(multicast, net, own, 'SSDP')
+        b = pool.submit(multicast, net, own, 'mDNS')
+        ssdp, ss = a.result()
+        mdns, ms = b.result()
+    print('SSDP:', dict(ss), '| mDNS:', dict(ms), flush=True)
+    print('Sem resposta multicast pode indicar restrição do iOS ou da rede; prosseguindo por TCP.')
     hosts = [h for h in net.hosts() if h != own]
-    found = []
-    try:
-        with ThreadPoolExecutor(max_workers=12) as pool:
-            for i, result in enumerate(pool.map(probe,hosts),1):
-                if result:
-                    found.append(result)
-                    print('\nEncontrado:', ' | '.join(result), flush=True)
-                if i % 20 == 0 or i == len(hosts):
-                    print('Consultados: %d/%d' % (i,len(hosts)), flush=True)
-    except Exception as e:
-        print('Falha na execução:', type(e).__name__)
-    print('\nDispositivos identificados:', len(found))
-    for row in found:
-        print(' | '.join(row))
-        if 'TPM187L_048.003.098.001' in row:
-            print('  Firmware semelhante ao teste 001: sem solução nativa validada; confirmar modelo.')
-    print('Ausência de resposta não indica ausência de TV nem incompatibilidade SKY+. Sem instalação automática.')
+    stats, results = Counter(), []
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        jobs = [pool.submit(probe, h, ssdp.get(str(h), ()), mdns.get(str(h), ())) for h in hosts]
+        for i, job in enumerate(as_completed(jobs), 1):
+            try:
+                ip, identities, evidence, counts = job.result()
+                stats.update(counts)
+                if identities or evidence:
+                    results.append((ip, identities, evidence))
+                    print('\nResposta:', ip, flush=True)
+                    for row in identities:
+                        print(' | '.join(row), flush=True)
+                        print('  ' + compatibility(*row[1:]), flush=True)
+                    if not identities:
+                        print('  Equipamento não identificado; não necessariamente uma TV.', flush=True)
+                    print('  Evidências:', '; '.join(evidence), flush=True)
+            except Exception as exc:
+                stats['falha_' + type(exc).__name__] += 1
+            if i % 20 == 0 or i == len(hosts):
+                print('Consultados: %d/%d' % (i, len(hosts)), flush=True)
+    print('\nEndereços com identidade via API/UPnP:', sum(bool(x[1]) for x in results))
+    print('Endereços com respostas sem identidade:', sum(not x[1] for x in results))
+    print('Resumo de consultas:', dict(stats))
+    print('Recusa TCP é indício, não prova de equipamento ativo; UPnP/mDNS não garantem que seja TV.')
+    print('Ausência de resposta não prova ausência da TV nem incompatibilidade. Nenhum dado foi enviado ou salvo pelo scanner.')
 
 
 if __name__ == '__main__':
