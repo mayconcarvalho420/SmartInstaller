@@ -1,0 +1,56 @@
+{
+  "schema": "smartinstaller.catalog.v1",
+  "cases": [
+    {
+      "brand": "Philips",
+      "model": "Não confirmado",
+      "firmware": "TPM187L_048.003.098.001",
+      "platform": "saphi",
+      "status": "inconclusive",
+      "note": "Zeasn 1.29.3; app não localizado e navegador travou em Loading. Sem instalação nativa validada.",
+      "case": "001"
+    },
+    {
+      "brand": "SEMP TCL",
+      "model": "L43S3900FS",
+      "firmware": "000048",
+      "platform": "other",
+      "status": "no_supported_method",
+      "note": "Fabricante informa ausência de instalação de novos apps neste modelo. Orientar dispositivo externo oficialmente compatível.",
+      "case": "003"
+    },
+    {
+      "brand": "TV Box genérica",
+      "model": "Não confirmado",
+      "firmware": "NRD91N",
+      "platform": "android",
+      "status": "blocked",
+      "note": "Android 12 informado e build de Android 7.0; firmware test-keys. Não forçar APK.",
+      "case": "004"
+    },
+    {
+      "brand": "Aiwa",
+      "model": "Não confirmado",
+      "platform": "unknown",
+      "status": "discovery_only",
+      "note": "ICMP validado; modelo e compatibilidade desconhecidos.",
+      "case": "005"
+    },
+    {
+      "brand": "Roku",
+      "model": "Não confirmado",
+      "platform": "roku",
+      "status": "discovery_only",
+      "note": "SSDP unicast e AirPlay identificados; instalação não testada.",
+      "case": "007"
+    },
+    {
+      "brand": "HQ / LG",
+      "model": "Não confirmado",
+      "platform": "unknown",
+      "status": "inconclusive",
+      "note": "Teste interrompido; não generalizar compatibilidade.",
+      "case": "006"
+    }
+  ]
+}
