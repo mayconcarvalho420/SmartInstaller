@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""SmartInstaller Android LAB: desktop with official Android SDK tools.
+Only explicitly selected, previously authorized ADB targets. No auto-connect,
+root, DRM bypass, security changes, account access or credential collection.
+"""
+import argparse
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+PACKAGE = "br.com.skymais"
+STORE = "https://play.google.com/store/apps/details?id=" + PACKAGE
+ACTIVATION = "https://www.skymais.com.br/ativar"
+API_RELEASE = {23:"6",24:"7",25:"7.1",26:"8",27:"8.1",28:"9",29:"10",30:"11",31:"12",32:"12",33:"13",34:"14",35:"15",36:"16",37:"17"}
+PROPS = {
+    "manufacturer":"ro.product.manufacturer", "model":"ro.product.model",
+    "release":"ro.build.version.release", "sdk":"ro.build.version.sdk",
+    "build":"ro.build.id", "description":"ro.build.description",
+    "tags":"ro.build.tags", "type":"ro.build.type",
+    "patch":"ro.build.version.security_patch", "abi":"ro.product.cpu.abilist",
+    "primary_abi":"ro.product.cpu.abi", "boot_state":"ro.boot.verifiedbootstate",
+    "device_locked":"ro.boot.flash.locked"
+}
+
+
+def run(tool, *args, timeout=25):
+    path = shutil.which(tool)
+    if not path:
+        raise RuntimeError("Ferramenta não encontrada: " + tool + ". Instale Android SDK Platform/Build Tools no computador.")
+    p = subprocess.run([path, *args], text=True, capture_output=True, timeout=timeout, check=False)
+    if p.returncode:
+        raise RuntimeError(tool + " falhou: " + (p.stderr or p.stdout).strip()[:400])
+    return p.stdout.strip()
+
+
+def adb(serial, *args, timeout=25):
+    return run("adb", "-s", serial, *args, timeout=timeout)
+
+
+def flags(info):
+    out = []
+    try:
+        sdk = int(info.get("sdk", ""))
+    except (ValueError, TypeError):
+        sdk = None
+    expected = API_RELEASE.get(sdk)
+    release = str(info.get("release",""))
+    if expected and release and not (release == expected or release.startswith(expected+".")):
+        out.append("Versão Android diverge do SDK informado.")
+    if sdk is None:
+        out.append("SDK não confirmado.")
+    build = " ".join(str(info.get(k,"")) for k in ("build","description"))
+    if re.search(r"\bNRD91N\b",build,re.I) and not release.startswith("7.0"):
+        out.append("NRD91N corresponde ao Android 7.0 no AOSP; versão exibida é inconsistente.")
+    if "test-keys" in str(info.get("tags","")) + " " + build:
+        out.append("Firmware com test-keys; procedência/segurança não confirmadas.")
+    if info.get("type") in ("eng","userdebug") or re.search(r"(?:-eng\b|-userdebug\b)",build):
+        out.append("Compilação de engenharia/depuração; não validar como aparelho de produção.")
+    if info.get("boot_state") in ("orange","yellow","red") or info.get("device_locked") == "0":
+        out.append("Boot verificado ou bloqueio do bootloader requer avaliação.")
+    return out
+
+
+def check_device(serial):
+    rows = run("adb","devices").splitlines()
+    if not any(len(r.split()) >= 2 and r.split()[0] == serial and r.split()[1] == "device" for r in rows):
+        raise RuntimeError("Selecione um aparelho em estado device, previamente pareado e autorizado. Não tentaremos conectar automaticamente.")
+
+
+def installed(serial, package):
+    raw = adb(serial,"shell","pm","list","packages",package)
+    return "package:"+package in raw.splitlines()
+
+
+def diagnose(serial):
+    check_device(serial)
+    info = {k:adb(serial,"shell","getprop",prop)[:250] for k,prop in PROPS.items()}
+    features = adb(serial,"shell","pm","list","features")
+    info["tv_features"] = [x for x in ("android.software.leanback","android.hardware.type.television") if "feature:"+x in features.splitlines()]
+    info["play_store_present"] = installed(serial,"com.android.vending")
+    info["sky_package_present"] = installed(serial,PACKAGE)
+    info["warnings"] = flags(info)
+    info["play_protect_certification"] = "Verificar manualmente na Play Store; presença da loja não prova certificação."
+    info["widevine"] = "Não verificado; consultar diagnóstico DRM local e reprodução oficial."
+    info["playback"] = "Não validada."
+    return info
+
+
+def approve(info, certified):
+    if info["warnings"]:
+        raise RuntimeError("Instalação bloqueada: inconsistências de segurança/firmware. Consulte o fabricante.")
+    if not certified:
+        raise RuntimeError("Confirme presencialmente a certificação Play Protect antes da instalação.")
+    if not info["tv_features"]:
+        raise RuntimeError("Recursos Android TV não identificados. Não forçar instalação de APK.")
+
+
+def sha256(path):
+    with path.open("rb") as f:
+        h=hashlib.sha256()
+        for chunk in iter(lambda:f.read(1024*1024),b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def pin(value):
+    value = value.lower().replace(":","")
+    if not re.fullmatch(r"[0-9a-f]{64}",value):
+        raise RuntimeError("Pin SHA-256 inválido.")
+    return value
+
+
+def apk_check(path, expected_hash, expected_cert, info):
+    if not path.is_file() or path.suffix.lower() != ".apk":
+        raise RuntimeError("Forneça um APK único autorizado; splits/APKS não são suportados.")
+    if sha256(path) != pin(expected_hash):
+        raise RuntimeError("SHA-256 do APK não corresponde ao valor oficial autorizado.")
+    cert = run("apksigner","verify","--print-certs",str(path))
+    found = re.findall(r"Signer #\d+ certificate SHA-256 digest:\s*([a-fA-F0-9:]+)",cert)
+    if len(found) != 1 or pin(found[0]) != pin(expected_cert):
+        raise RuntimeError("Certificado não corresponde ao pin oficial autorizado.")
+    badging = run("aapt2","dump","badging",str(path))
+    pkg = re.search(r"^package:\s+name='([^']+)'",badging,re.M)
+    min_sdk = re.search(r"^sdkVersion:'(\d+)'",badging,re.M)
+    max_sdk = re.search(r"^maxSdkVersion:'(\d+)'",badging,re.M)
+    if not pkg or pkg.group(1) != PACKAGE:
+        raise RuntimeError("Pacote diferente do identificador oficial conhecido.")
+    if not min_sdk or int(info["sdk"]) < int(min_sdk.group(1)):
+        raise RuntimeError("SDK insuficiente ou requisito não identificado.")
+    if max_sdk and int(info["sdk"]) > int(max_sdk.group(1)):
+        raise RuntimeError("SDK superior ao máximo declarado.")
+    native = re.search(r"^native-code:(.*)$",badging,re.M)
+    if native:
+        abis = set(re.findall(r"'([^']+)'",native.group(1)))
+        if not abis.intersection((info["abi"] or info["primary_abi"]).split(",")):
+            raise RuntimeError("ABI incompatível.")
+    if not re.search(r"^leanback-launchable-activity:",badging,re.M):
+        raise RuntimeError("APK não declara atividade Leanback para TV.")
+    return True
+
+
+def confirmation(message):
+    print(message)
+    if input("Digite SIM para confirmar a operação neste aparelho autorizado: ").strip().upper() != "SIM":
+        raise RuntimeError("Cancelado.")
+
+
+def self_test():
+    assert flags({"sdk":"31","release":"12","tags":"release-keys","type":"user"}) == []
+    assert flags({"sdk":"24","release":"12","description":"dolphin_fvd_p1-eng 7.0 NRD91N test-keys"})
+    assert flags({"sdk":"31","release":"12","build":"NRD91N"})
+    assert pin("a"*64) == "a"*64
+    try:
+        pin("invalid")
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("pin")
+    try:
+        approve({"warnings":["risco"],"tv_features":["android.software.leanback"]},True)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("security gate")
+    print("6 verificações de lógica aprovadas (sem equipamento físico).")
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("action",choices=("devices","diagnose","store","install","self-test"))
+    p.add_argument("--serial")
+    p.add_argument("--certified",action="store_true",help="Certificação Play Protect conferida presencialmente")
+    p.add_argument("--apk",type=Path)
+    p.add_argument("--sha256",help="SHA-256 fornecido pela distribuidora autorizada")
+    p.add_argument("--cert-sha256",help="Pin do certificado fornecido pela distribuidora autorizada")
+    args=p.parse_args()
+    try:
+        if args.action=="self-test":
+            self_test();return 0
+        if args.action=="devices":
+            print(run("adb","devices","-l"));return 0
+        if not args.serial:
+            raise RuntimeError("Informe --serial do dispositivo já autorizado.")
+        info=diagnose(args.serial)
+        print(json.dumps(info,ensure_ascii=False,indent=2))
+        if args.action=="diagnose":return 0
+        approve(info,args.certified)
+        if args.action=="store":
+            if not info["play_store_present"]:
+                raise RuntimeError("Google Play não encontrada. Use canal oficial do fabricante.")
+            confirmation("Abrir ficha SKY+ na Play Store da TV. O cliente confirma a instalação pela loja.")
+            print(adb(args.serial,"shell","am","start","-a","android.intent.action.VIEW","-d","market://details?id="+PACKAGE,"-p","com.android.vending"))
+            print("Abertura solicitada; disponibilidade/instalação não confirmadas.")
+        elif args.action=="install":
+            if info["sky_package_present"]:
+                raise RuntimeError("Pacote já instalado; atualize pela loja oficial. Não sobrescrever.")
+            if not (args.apk and args.sha256 and args.cert_sha256):
+                raise RuntimeError("APK oficial + hash + pin de certificado fornecidos por canal autorizado são obrigatórios.")
+            apk_check(args.apk,args.sha256,args.cert_sha256,info)
+            confirmation("Instalar somente o APK validado e autorizado. Não haverá downgrade, remoção de proteção ou login.")
+            print(adb(args.serial,"install",str(args.apk.resolve()),timeout=180))
+            print("Pacote localizado após instalação:",installed(args.serial,PACKAGE))
+            print("Ainda precisa testar ativação e reprodução. Não comprova compatibilidade.")
+        print("Ativação oficial:",ACTIVATION)
+        return 0
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
+        print("Operação interrompida:",str(exc),file=sys.stderr);return 1
+
+
+if __name__=="__main__":
+    sys.exit(main())
