@@ -421,17 +421,18 @@ def ssdp_unicast(ip, own, net):
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.bind((str(own), 0))
-            sock.connect((str(ip),1900))
             for st in targets:
                 msg = 'M-SEARCH * HTTP/1.1\r\nHOST: %s:1900\r\nMAN: "ssdp:discover"\r\nST: %s\r\n\r\n' % (ip,st)
-                sock.send(msg.encode('ascii'))
+                sock.sendto(msg.encode('ascii'), (str(ip),1900))
             deadline = time.monotonic() + 1.5
             while time.monotonic() < deadline and len(hits) < 8:
                 sock.settimeout(max(.001, deadline-time.monotonic()))
                 try:
-                    data = sock.recv(8192)
+                    data, sender = sock.recvfrom(8192)
                 except socket.timeout:
                     break
+                if sender[0] != str(ip):
+                    continue
                 loc = ssdp_location(data,str(ip),net)
                 if loc:
                     hits.add(loc)
