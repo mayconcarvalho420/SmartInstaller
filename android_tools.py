@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 PACKAGE = "br.com.skymais"
@@ -149,6 +150,54 @@ def confirmation(message):
         raise RuntimeError("Cancelado.")
 
 
+def launch_sky(serial):
+    check_device(serial)
+    if not installed(serial, PACKAGE):
+        raise RuntimeError("SKY+ não localizado no aparelho.")
+    raw = adb(serial,"shell","cmd","package","resolve-activity","--brief","-a",
+              "android.intent.action.MAIN","-c","android.intent.category.LEANBACK_LAUNCHER","-p",PACKAGE)
+    components = [line.strip() for line in raw.splitlines()
+                  if re.fullmatch(re.escape(PACKAGE)+r"/[A-Za-z0-9_.$]+",line.strip())]
+    if len(components) != 1:
+        raise RuntimeError("Atividade de TV não identificada. Abra o app manualmente.")
+    result = adb(serial,"shell","am","start","-W","-n",components[0])
+    if not re.search(r"^Status:\s*ok\s*$",result,re.M|re.I):
+        raise RuntimeError("Abertura não confirmada. Abra manualmente e confira a tela.")
+    print("Aplicativo aberto; ativação e reprodução ainda precisam ser testadas.")
+
+
+def verified_install(serial, args, info):
+    if not (args.apk and args.sha256 and args.cert_sha256):
+        raise RuntimeError("APK oficial + hash + pin de certificado fornecidos por canal autorizado são obrigatórios.")
+    # Copy into a private temporary directory; validate the actual file being installed.
+    if not args.apk.is_file() or args.apk.suffix.lower() != ".apk":
+        raise RuntimeError("Forneça um APK único autorizado.")
+    with tempfile.TemporaryDirectory(prefix="smartinstaller-") as directory:
+        path = Path(directory)/"sky.apk"
+        shutil.copyfile(args.apk,path)
+        apk_check(path,args.sha256,args.cert_sha256,info)
+        confirmation("Instalar APK oficial validado neste aparelho. Nenhum login ou alteração de proteção.")
+        check_device(serial)
+        if installed(serial,PACKAGE):
+            raise RuntimeError("Pacote já instalado; nenhuma sobrescrita realizada.")
+        result = adb(serial,"install",str(path),timeout=180)
+        if not re.search(r"^Success\s*$",result,re.M) or not installed(serial,PACKAGE):
+            raise RuntimeError("Instalação não confirmada; consulte o aparelho e a loja oficial.")
+        print("Pacote instalado e presença verificada. Reprodução ainda não validada.")
+
+
+def open_store(serial, info):
+    if not info["play_store_present"]:
+        raise RuntimeError("Google Play não encontrada; use canal oficial do fabricante.")
+    confirmation("Abrir ficha SKY+ na Play Store da TV. Cliente confirma instalação na loja.")
+    check_device(serial)
+    result=adb(serial,"shell","am","start","-W","-a","android.intent.action.VIEW",
+               "-d","market://details?id="+PACKAGE,"-p","com.android.vending")
+    if not re.search(r"^Status:\s*ok\s*$",result,re.M|re.I):
+        raise RuntimeError("Abertura da loja não confirmada. Pesquise SKY+ manualmente.")
+    print("Loja aberta; disponibilidade e instalação não confirmadas.")
+
+
 def self_test():
     assert flags({"sdk":"31","release":"12","tags":"release-keys","type":"user"}) == []
     assert flags({"sdk":"24","release":"12","description":"dolphin_fvd_p1-eng 7.0 NRD91N test-keys"})
@@ -171,7 +220,7 @@ def self_test():
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action",choices=("devices","diagnose","store","install","self-test"))
+    p.add_argument("action",choices=("devices","diagnose","store","install","launch","workflow","self-test"))
     p.add_argument("--serial")
     p.add_argument("--certified",action="store_true",help="Certificação Play Protect conferida presencialmente")
     p.add_argument("--apk",type=Path)
@@ -189,22 +238,29 @@ def main():
         print(json.dumps(info,ensure_ascii=False,indent=2))
         if args.action=="diagnose":return 0
         approve(info,args.certified)
+        print("Alvo selecionado:",info["manufacturer"],info["model"],"| Android",info["release"])
         if args.action=="store":
-            if not info["play_store_present"]:
-                raise RuntimeError("Google Play não encontrada. Use canal oficial do fabricante.")
-            confirmation("Abrir ficha SKY+ na Play Store da TV. O cliente confirma a instalação pela loja.")
-            print(adb(args.serial,"shell","am","start","-a","android.intent.action.VIEW","-d","market://details?id="+PACKAGE,"-p","com.android.vending"))
-            print("Abertura solicitada; disponibilidade/instalação não confirmadas.")
+            open_store(args.serial,info)
         elif args.action=="install":
             if info["sky_package_present"]:
                 raise RuntimeError("Pacote já instalado; atualize pela loja oficial. Não sobrescrever.")
-            if not (args.apk and args.sha256 and args.cert_sha256):
-                raise RuntimeError("APK oficial + hash + pin de certificado fornecidos por canal autorizado são obrigatórios.")
-            apk_check(args.apk,args.sha256,args.cert_sha256,info)
-            confirmation("Instalar somente o APK validado e autorizado. Não haverá downgrade, remoção de proteção ou login.")
-            print(adb(args.serial,"install",str(args.apk.resolve()),timeout=180))
-            print("Pacote localizado após instalação:",installed(args.serial,PACKAGE))
-            print("Ainda precisa testar ativação e reprodução. Não comprova compatibilidade.")
+            verified_install(args.serial,args,info)
+        elif args.action=="launch":
+            confirmation("Abrir SKY+ já instalado no aparelho selecionado.")
+            launch_sky(args.serial)
+        elif args.action=="workflow":
+            if info["sky_package_present"]:
+                confirmation("SKY+ já instalado. Abrir para validar reprodução.")
+                launch_sky(args.serial)
+            elif args.apk or args.sha256 or args.cert_sha256:
+                verified_install(args.serial,args,info)
+                confirmation("Abrir aplicativo recém-instalado para teste presencial.")
+                launch_sky(args.serial)
+            else:
+                open_store(args.serial,info)
+                confirmation("Após instalar pela loja oficial, confirme para verificar o pacote e abrir.")
+                launch_sky(args.serial)
+        print("Checklist presencial: ativação pelo cliente, canal ao vivo, áudio, tela cheia, estabilidade.")
         print("Ativação oficial:",ACTIVATION)
         return 0
     except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
