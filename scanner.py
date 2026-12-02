@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""SmartInstaller v0.6 LAB: consultas de leitura a TVs na rede autorizada."""
+"""SmartInstaller v0.7 LAB: consultas de leitura a TVs na rede autorizada."""
 import ctypes as C
 import ipaddress as I
 import json
 import socket
 import sys
 import argparse
+import contextlib
+from pathlib import Path
+from datetime import datetime
 import time
 import struct
 import errno
@@ -327,11 +330,37 @@ def probe(ip, locations=(), services=()):
     return ip, identities, sorted(evidence), stats
 
 
+class Tee:
+    def __init__(self, console, report):
+        self.console, self.report = console, report
+
+    def write(self, text):
+        self.console.write(text)
+        self.report.write(text)
+        return len(text)
+
+    def flush(self):
+        self.console.flush()
+        self.report.flush()
+
+
 def main():
     parser = argparse.ArgumentParser(description='SmartInstaller: descoberta na rede privada autorizada')
     parser.add_argument('--target', help='Consultar somente um IPv4 da faixa autorizada')
     parser.add_argument('--self-test', action='store_true')
+    parser.add_argument('--shortcut-authorized', action='store_true', help='Modo Atalhos: executar somente apos confirmacao explicita da rede pelo tecnico')
+    parser.add_argument('--report', action='store_true', help='Salvar relatorio local sobrescrevendo o anterior')
     args = parser.parse_args()
+    if args.report:
+        path = Path(__file__).resolve().with_name('smartinstaller-report.txt')
+        with path.open('w', encoding='utf-8') as report:
+            report.write('SmartInstaller — relatorio local | ' + datetime.now().isoformat(timespec='seconds') + '\n')
+            with contextlib.redirect_stdout(Tee(sys.stdout, report)):
+                return execute(args)
+    return execute(args)
+
+
+def execute(args):
     if args.self_test:
         assert compatibility('SEMP TCL', CASE_SEMP, '000048', '').startswith('Caso 003')
         assert compatibility('Philips', '', CASE_PHILIPS, '').startswith('Caso 001')
@@ -346,10 +375,16 @@ def main():
     detected = wifi()
     if detected:
         print('Wi-Fi detectado:', *detected)
+    if args.shortcut_authorized:
+        if not detected:
+            print('Cancelado: Wi-Fi nao detectado automaticamente. Conecte-se a rede autorizada e tente novamente; nenhum scan iniciado.')
+            return
+        ip, mask = detected
     else:
-        print('Abra Ajustes > Wi-Fi > (i) para conferir IP e máscara do iPhone.')
-    ip = input('IP do iPhone' + (' ['+detected[0]+']' if detected else '') + ': ').strip() or (detected[0] if detected else '')
-    mask = input('Máscara' + (' ['+detected[1]+']' if detected else '') + ': ').strip() or (detected[1] if detected else '')
+        if not detected:
+            print('Abra Ajustes > Wi-Fi > (i) para conferir IP e máscara do iPhone.')
+        ip = input('IP do iPhone' + (' ['+detected[0]+']' if detected else '') + ': ').strip() or (detected[0] if detected else '')
+        mask = input('Máscara' + (' ['+detected[1]+']' if detected else '') + ': ').strip() or (detected[1] if detected else '')
     try:
         net, own = scope(ip, mask)
         if detected and (str(own) != detected[0] or net != scope(*detected)[0]):
@@ -366,9 +401,11 @@ def main():
         except ValueError as exc:
             print('Alvo inválido:', exc); return
     print('Faixa consultada:', net, '| alvo:', target or 'todos os hosts')
-    if input('Possui autorização para esta faixa? Digite SIM: ').strip().upper() != 'SIM':
+    if not args.shortcut_authorized and input('Possui autorização para esta faixa? Digite SIM: ').strip().upper() != 'SIM':
         print('Cancelado.')
         return
+    if args.shortcut_authorized:
+        print('Modo Atalhos: autorizacao deve ter sido confirmada na interface antes da execucao.', flush=True)
     print('Descoberta SSDP e mDNS (experimental no iOS)...', flush=True)
     if target:
         ssdp, mdns, ss, ms = {}, {}, {'omitido':'alvo único'}, {'omitido':'alvo único'}
@@ -405,7 +442,9 @@ def main():
     print('Endereços com respostas sem identidade:', sum(not x[1] for x in results))
     print('Resumo de consultas:', dict(stats))
     print('Recusas TCP isoladas ficam no resumo. UPnP/mDNS e portas abertas não garantem que seja TV ou box.')
-    print('Ausência de resposta não prova ausência da TV nem incompatibilidade. Nenhum dado foi enviado ou salvo pelo scanner.')
+    print('Ausência de resposta não prova ausência da TV nem incompatibilidade. Nenhum dado foi enviado pelo scanner.')
+    if args.report:
+        print('Relatorio local: smartinstaller-report.txt (sobrescrito a cada execucao). Nao compartilhe IPs ou identificadores do cliente.')
 
 
 if __name__ == '__main__':
