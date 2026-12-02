@@ -16,7 +16,5 @@ jobs:
       - run: python scanner.py --self-test
       - run: python android_tools.py self-test
       - run: python -m unittest discover -s tests -p 'test_*.py'
-      - name: Check embedded JavaScript syntax
-        run: |
-          python -c "from pathlib import Path; s=Path('mobile.html').read_text(); Path('/tmp/mobile.js').write_text(s.split('<script>',1)[1].split('</script>',1)[0])"
-          node --check /tmp/mobile.js
+      - run: node --check operations.js && node --check mobile.js && node --check manager.js
+      - run: node tests/test_operations.js
