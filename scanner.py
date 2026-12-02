@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SmartInstaller v0.7 LAB: consultas de leitura a TVs na rede autorizada."""
+"""SmartInstaller v0.7.1 LAB: consultas de leitura a TVs na rede autorizada."""
 import ctypes as C
 import ipaddress as I
 import json
@@ -370,7 +370,7 @@ def execute(args):
         assert ssdp_location(b'HTTP/1.1 200 OK\r\nLOCATION: http://8.8.8.8/x\r\n\r\n','192.168.1.2',net) is None
         print('5 verificações de lógica aprovadas (sem rede).')
         return
-    print('SmartInstaller v0.7 LAB — descoberta e diagnóstico (somente leitura)')
+    print('SmartInstaller v0.7.1 LAB — descoberta e diagnóstico (somente leitura)')
     print('Conecte-se à rede privada autorizada. Sem VPN durante o teste.')
     detected = wifi()
     if detected:
@@ -438,6 +438,18 @@ def execute(args):
                 stats['falha_' + type(exc).__name__] += 1
             if i % 20 == 0 or i == len(hosts):
                 print('Consultados: %d/%d' % (i, len(hosts)), flush=True)
+    print('\n=== LISTA FINAL DE ENDEREÇOS COM RESPOSTA ===')
+    if not results:
+        print('Nenhum endereço com resposta reconhecida.')
+    for ip, identities, evidence in sorted(results, key=lambda item: I.IPv4Address(item[0])):
+        print('IP:', ip)
+        if identities:
+            for row in identities:
+                print('  ' + ' | '.join(row))
+        else:
+            print('  Identidade desconhecida (não necessariamente TV)')
+        print('  Evidências:', '; '.join(evidence) or 'Identidade via protocolo')
+    print('=== FIM DA LISTA ===')
     print('\nEndereços com identidade ou anúncio via API/UPnP/SSDP:', sum(bool(x[1]) for x in results))
     print('Endereços com respostas sem identidade:', sum(not x[1] for x in results))
     print('Resumo de consultas:', dict(stats))
