@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SmartInstaller v0.10 LAB: consultas de leitura a TVs na rede autorizada."""
+"""SmartInstaller v0.11 LAB: consultas de leitura a TVs na rede autorizada."""
 import ctypes as C
 import ipaddress as I
 import json
@@ -13,6 +13,7 @@ import time
 import struct
 import errno
 import os
+import csv
 from collections import Counter
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -408,6 +409,12 @@ def classify(identities, evidence, names):
         return 'Candidato Android / box — não confirmado'
     if any('Google Cast' in x or '_googlecast.' in x or '_airplay.' in x for x in evidence):
         return 'Receptor multimídia possível — não confirmado'
+    if any('possível LG webOS' in x for x in evidence):
+        return 'Possível LG webOS — indício por porta TCP; confirmar modelo'
+    if any(n.lower().rstrip('.') == 'android.local' or n.lower().startswith('android-') for n in names):
+        return 'Possível Android — hostname genérico; pode ser celular, TV ou box'
+    if any('possível serviço SMB' in x for x in evidence):
+        return 'Possível computador ou servidor SMB — sistema não confirmado'
     if hints:
         return 'Fabricante sugerido pelo hostname: ' + ', '.join(hints) + ' (não confirmado)'
     return 'Host sem identidade — tipo desconhecido'
@@ -499,7 +506,142 @@ def refine_identity(ip, own, net, identities, evidence):
             stats['roku_porta_aberta'] += 1
     except OSError as exc:
         stats['roku_porta_'+error_kind(exc)] += 1
+    extra,counts=extra_service_hints(ip,own)
+    ev.update(extra)
+    stats.update(counts)
     return ids, sorted(ev), stats
+
+
+def netbios_names(data, ident):
+    try:
+        rxid, flags, qd, an, ns, ar = struct.unpack_from('!6H',data)
+        if rxid != ident or not flags & 0x8000 or flags & 0x020f or qd > 1 or an > 32:
+            return []
+        pos = 12
+        for _ in range(qd):
+            _, pos = read_dns_name(data,pos)
+            pos += 4
+        out = []
+        for _ in range(an):
+            _, pos = read_dns_name(data,pos)
+            typ, cls, ttl, size = struct.unpack_from('!HHIH',data,pos)
+            pos += 10
+            if pos+size > len(data):
+                return []
+            if typ == 0x21 and cls == 1 and size:
+                count = data[pos]
+                if 1+18*count > size:
+                    return []
+                for i in range(count):
+                    at = pos+1+18*i
+                    suffix = data[at+15]
+                    bits = struct.unpack_from('!H',data,at+16)[0]
+                    name = data[at:at+15].decode('ascii','ignore').strip()
+                    # Individual active workstation/server names only, no group/user names.
+                    if suffix in (0,0x20) and not bits & 0x8000 and bits & 0x0400 and name and name.isprintable():
+                        out.append(clean(name))
+            pos += size
+        return sorted(set(out))
+    except (ValueError,struct.error,UnicodeError,IndexError):
+        return []
+
+
+def netbios_query(ip,own):
+    ident = int.from_bytes(os.urandom(2),'big')
+    raw = b'*'+b'\0'*15
+    encoded = bytes(v for x in raw for v in (65+(x>>4),65+(x&15)))
+    packet = struct.pack('!6H',ident,0,1,0,0,0)+b'\x20'+encoded+b'\0'+struct.pack('!HH',0x21,1)
+    try:
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+            sock.bind((str(own),0))
+            sock.connect((str(ip),137))
+            sock.settimeout(.7)
+            sock.send(packet)
+            names = netbios_names(sock.recv(4096),ident)
+            return names, 'respondeu' if names else 'sem_nome'
+    except OSError as exc:
+        return [],error_kind(exc)
+
+
+def mac_prefix(mac):
+    import re
+    value = re.sub(r'[:-]','',str(mac or '')).upper()
+    if not re.fullmatch(r'[0-9A-F]{12}',value) or int(value[:2],16)&3 or value == '000000000000':
+        return None
+    return value
+
+
+def read_oui(path):
+    """Optional official IEEE CSV, MA-L/MA-M/MA-S; no internet lookup."""
+    if not path:
+        return {}
+    with open(path,encoding='utf-8-sig',newline='') as f:
+        rows=csv.DictReader(f)
+        if not {'Assignment','Organization Name'}.issubset(rows.fieldnames or []):
+            raise ValueError('CSV IEEE deve conter Assignment e Organization Name.')
+        out={}
+        for row in rows:
+            prefix=(row.get('Assignment') or '').strip().upper()
+            if len(prefix) in (6,7,9) and all(x in '0123456789ABCDEF' for x in prefix):
+                out[prefix]=clean(row.get('Organization Name'))
+        return out
+
+
+def oui_vendor(mac,registry):
+    key=mac_prefix(mac)
+    if key:
+        for n in (9,7,6):
+            if key[:n] in registry:
+                return registry[key[:n]]
+    return None
+
+
+def read_inventory(path,net,own,registry):
+    """User-provided authorized DHCP/client list. Never log or export full MAC."""
+    if not path:
+        return {}
+    if Path(path).stat().st_size > 2*1024*1024:
+        raise ValueError('Inventário excede 2 MB.')
+    out={}
+    with open(path,encoding='utf-8-sig',newline='') as f:
+        rows=csv.DictReader(f)
+        if 'ip' not in (rows.fieldnames or []):
+            raise ValueError('CSV de inventário exige coluna ip; opcionais hostname,mac,vendor.')
+        for row in rows:
+            try:
+                ip=I.IPv4Address((row.get('ip') or '').strip())
+            except ValueError:
+                continue
+            if ip not in net or ip in (own,net.network_address,net.broadcast_address):
+                continue
+            name=clean(row.get('hostname')) if row.get('hostname') else ''
+            mac=row.get('mac') or ''
+            vendor=oui_vendor(mac,registry)
+            declared=clean(row.get('vendor')) if row.get('vendor') else ''
+            ev=['Inventário do roteador informado pelo técnico — presença atual não garantida']
+            if vendor:
+                ev.append('OUI da interface: '+vendor+' — fabricante do aparelho não confirmado')
+            elif mac and not mac_prefix(mac):
+                ev.append('MAC local/aleatório ou inválido — OUI não atribuído')
+            if declared:
+                ev.append('Fabricante informado no inventário: '+declared+' — não confirmado')
+            out[str(ip)]=([name] if name else [],ev)
+    return out
+
+
+def extra_service_hints(ip,own):
+    evidence,stats=[],Counter()
+    for port in (3000,3001,445):
+        try:
+            with socket.create_connection((ip,port),timeout=.65,source_address=(str(own),0)):
+                if port in (3000,3001):
+                    evidence.append('TCP %d aberto — possível LG webOS; não confirma fabricante'%port)
+                else:
+                    evidence.append('TCP 445 aberto — possível serviço SMB, não confirma Windows')
+                stats['extra_tcp_aberto']+=1
+        except OSError as exc:
+            stats['extra_tcp_'+error_kind(exc)]+=1
+    return evidence,stats
 
 
 def enrich(ip, own, server):
@@ -508,7 +650,9 @@ def enrich(ip, own, server):
     if server and not names:
         names, status = local_ptr(ip, own, server)
         statuses['dns_local'] = status
-    return names, statuses
+    nb_names, status = netbios_query(ip, own)
+    statuses['netbios'] = status
+    return sorted(set(names+nb_names)), statuses
 
 
 def export_results(results, metadata):
@@ -516,7 +660,7 @@ def export_results(results, metadata):
     for ip, identities, evidence, names in results:
         devices.append({'ip':ip, 'identities':[dict(zip(('protocol','brand','model','version','platform'), row), diagnosis=compatibility(*row[1:])) for row in identities],
                         'evidence':evidence, 'hostnames':names, 'classification':classify(identities,evidence,names)})
-    return dict(metadata, schema='smartinstaller.scan.v1', version='0.10', devices=devices)
+    return dict(metadata, schema='smartinstaller.scan.v1', version='0.11', devices=devices)
 
 
 def probe(ip, locations=(), services=(), own=None, detailed=False):
@@ -594,11 +738,13 @@ class Tee:
 
 def main():
     parser = argparse.ArgumentParser(description='SmartInstaller: descoberta na rede privada autorizada')
-    parser.add_argument('--version', action='version', version='SmartInstaller v0.10 LAB')
+    parser.add_argument('--version', action='version', version='SmartInstaller v0.11 LAB')
     parser.add_argument('--target', help='Consultar somente um IPv4 da faixa autorizada')
     parser.add_argument('--self-test', action='store_true')
     parser.add_argument('--shortcut-authorized', action='store_true', help='Modo Atalhos: executar somente apos confirmacao explicita da rede pelo tecnico')
     parser.add_argument('--dns-server', help='DNS local autorizado na mesma faixa (opcional; pode encaminhar PTR)')
+    parser.add_argument('--inventory', help='CSV autorizado do roteador: ip,hostname,mac,vendor')
+    parser.add_argument('--oui', help='CSV IEEE local para cruzamento de MAC do inventário')
     parser.add_argument('--report', action='store_true', help='Salvar relatorio local sobrescrevendo o anterior')
     args = parser.parse_args()
     if args.report:
@@ -642,9 +788,17 @@ def execute(args):
         assert 'Android' in classify([],['mDNS unicast _androidtvremote2._tcp.local'],[])
         assert 'Receptor' in classify([],['mDNS unicast _googlecast._tcp.local'],[])
         assert 'desconhecido' in classify([],['ICMP respondeu'],['x01200example.local'])
-        print('24 verificações de lógica aprovadas (sem rede).')
+        assert mac_prefix('00:11:22:33:44:55') == '001122334455'
+        assert mac_prefix('02:11:22:33:44:55') is None
+        assert oui_vendor('00:11:22:33:44:55',{'001122':'Example','0011223':'More specific'})=='More specific'
+        assert 'Android' in classify([],[],['android.local'])
+        assert 'LG webOS' in classify([],['TCP 3000 aberto — possível LG webOS; não confirma fabricante'],[])
+        assert 'SMB' in classify([],['TCP 445 aberto — possível serviço SMB, não confirma Windows'],[])
+        assert netbios_names(b'invalid',42)==[]
+        assert netbios_names(struct.pack('!6H',43,0x8000,0,0,0,0),42)==[]
+        print('32 verificações de lógica aprovadas (sem rede).')
         return
-    print('SmartInstaller v0.10 LAB — descoberta e diagnóstico (somente leitura)')
+    print('SmartInstaller v0.11 LAB — descoberta e diagnóstico (somente leitura)')
     print('Conecte-se à rede privada autorizada. Sem VPN durante o teste.')
     detected = wifi()
     if detected:
@@ -690,6 +844,10 @@ def execute(args):
         return
     if args.shortcut_authorized:
         print('Modo Atalhos: autorizacao deve ter sido confirmada na interface antes da execucao.', flush=True)
+    try:
+        inventory = read_inventory(args.inventory,net,own,read_oui(args.oui))
+    except (OSError,ValueError,csv.Error) as exc:
+        print('Inventário inválido:',type(exc).__name__); return
     print('Descoberta SSDP e mDNS (experimental no iOS)...', flush=True)
     if target:
         ssdp, mdns, ss, ms = {}, {}, {'omitido':'alvo único'}, {'omitido':'alvo único'}
@@ -724,7 +882,22 @@ def execute(args):
                 stats['falha_' + type(exc).__name__] += 1
             if i % 20 == 0 or i == len(hosts):
                 print('Consultados: %d/%d' % (i, len(hosts)), flush=True)
-    print('\nIdentificando serviços dos hosts encontrados (SSDP e mDNS unicast)...', flush=True)
+    print('\nSegunda tentativa ICMP nos endereços sem evidência...', flush=True)
+    known={ip for ip,ids,ev in results}
+    missing=[h for h in hosts if str(h) not in known]
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        retry={pool.submit(icmp_echo,h,own):str(h) for h in missing}
+        for job in as_completed(retry):
+            ip=retry[job]
+            try:
+                status,rtt=job.result()
+                stats['icmp_retry_'+status]+=1
+                if rtt is not None:
+                    stats['icmp_respondeu']+=1
+                    results.append((ip,[],['ICMP respondeu na segunda tentativa (%.1f ms) — host ativo, tipo a confirmar'%rtt]))
+            except Exception:
+                stats['icmp_retry_falhou']+=1
+    print('Identificando serviços dos hosts encontrados (SSDP e mDNS unicast)...', flush=True)
     refined = []
     with ThreadPoolExecutor(max_workers=6) as pool:
         pending = {pool.submit(refine_identity, ip, own, net, ids, ev):(ip,ids,ev) for ip,ids,ev in results}
@@ -751,10 +924,20 @@ def execute(args):
                 names = []
                 stats['enriquecimento_falhou'] += 1
             enriched.append((ip, ids, ev, names))
+    # Inventory may add known leases without asserting that the devices are online.
+    combined=[]
+    for ip,ids,ev,names in enriched:
+        inv_names,inv_ev=inventory.get(ip,([],[]))
+        combined.append((ip,ids,sorted(set(ev+inv_ev)),sorted(set(names+inv_names))))
+    present={x[0] for x in combined}
+    for ip,(names,ev) in inventory.items():
+        if ip not in present and (not target or ip==str(target)):
+            combined.append((ip,[],ev+['Somente inventário — não respondeu ao scanner'],names))
+    enriched=combined
     enriched.sort(key=lambda item: I.IPv4Address(item[0]))
     print('\n=== LISTA FINAL DE ENDEREÇOS COM RESPOSTA ===')
-    if not results:
-        print('Nenhum endereço com resposta reconhecida.')
+    if not enriched:
+        print('Nenhum endereço com resposta ou inventário reconhecido.')
     for ip, identities, evidence, names in enriched:
         print('IP:', ip)
         if identities:
@@ -771,6 +954,7 @@ def execute(args):
     print('\nEndereços com identidade ou anúncio via API/UPnP/SSDP:', sum(bool(x[1]) for x in results))
     print('Endereços com respostas sem identidade:', sum(not x[1] for x in results))
     print('Hosts com resposta ICMP:', stats.get('icmp_respondeu', 0))
+    print('Endereços somente no inventário (atividade não confirmada):', len(enriched)-len(results))
     print('Resumo de consultas:', dict(stats))
     print('Recusas TCP isoladas ficam no resumo. UPnP/mDNS e portas abertas não garantem que seja TV ou box.')
     print('Ausência de resposta não prova ausência da TV nem incompatibilidade. Nenhum dado foi enviado pelo scanner.')
