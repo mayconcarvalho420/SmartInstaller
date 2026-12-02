@@ -1,0 +1,8 @@
+{
+  "schema": "smartinstaller.release.v1",
+  "version": "0.13",
+  "channel": "pilot",
+  "scanner_commit": "0bc4560974f130730d72076ec89fcb696320300a",
+  "android_commit": "753da4bc22ca7881fcd7c8c03e688cb60df687a0",
+  "min_scanner": "0.13"
+}
