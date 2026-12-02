@@ -4,7 +4,7 @@
 - Modelo confirmado pela etiqueta: L43S3900FS, 43 polegadas.
 - Software mostrado pela TV: 000048, 17/08/2018 11:07:00.
 - Módulo: W2CM2510.
-- Scanner v0.4 no iPhone: 253 endereços consultados, zero identificações; conexão da TV à mesma LAN ainda não confirmada.
+- Scanner v0.4 no iPhone: 253 endereços consultados, zero identificações. TV indicava conexão Wi-Fi com IPv4 na mesma faixa /24 do iPhone; comunicação direta não confirmada. Ping à TV: 4 enviados, 0 recebidos. Após conectar cabo de rede, novo scanner consultou 253 endereços e obteve zero identificações; novo IP e modo LAN não confirmados. Técnico não encontrou loja de aplicativos.
 - Plataforma: Smart TV legada com aplicativos pré-instalados; nome do sistema operacional não confirmado.
 - O fabricante informou, em resposta pública específica sobre esse modelo, que não permite baixar novos aplicativos. Não há método nativo de instalação SKY+ validado.
 - Recomendar dispositivo HDMI oficialmente compatível com SKY+ caso o serviço não esteja disponível entre os apps existentes.
