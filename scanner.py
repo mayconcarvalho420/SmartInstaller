@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SmartInstaller v0.11 LAB: consultas de leitura a TVs na rede autorizada."""
+"""SmartInstaller v0.12 LAB: consultas de leitura a TVs na rede autorizada."""
 import ctypes as C
 import ipaddress as I
 import json
@@ -662,7 +662,7 @@ def export_results(results, metadata):
     for ip, identities, evidence, names in results:
         devices.append({'ip':ip, 'identities':[dict(zip(('protocol','brand','model','version','platform'), row), diagnosis=compatibility(*row[1:])) for row in identities],
                         'evidence':evidence, 'hostnames':names, 'classification':classify(identities,evidence,names)})
-    return dict(metadata, schema='smartinstaller.scan.v1', version='0.11', devices=devices)
+    return dict(metadata, schema='smartinstaller.scan.v1', version='0.12', devices=devices)
 
 
 def probe(ip, locations=(), services=(), own=None, detailed=False):
@@ -740,7 +740,7 @@ class Tee:
 
 def main():
     parser = argparse.ArgumentParser(description='SmartInstaller: descoberta na rede privada autorizada')
-    parser.add_argument('--version', action='version', version='SmartInstaller v0.11 LAB')
+    parser.add_argument('--version', action='version', version='SmartInstaller v0.12 LAB')
     parser.add_argument('--target', help='Consultar somente um IPv4 da faixa autorizada')
     parser.add_argument('--self-test', action='store_true')
     parser.add_argument('--shortcut-authorized', action='store_true', help='Modo Atalhos: executar somente apos confirmacao explicita da rede pelo tecnico')
@@ -749,8 +749,12 @@ def main():
     parser.add_argument('--oui', help='CSV IEEE local para cruzamento de MAC do inventário')
     parser.add_argument('--report', action='store_true', help='Salvar relatorio local sobrescrevendo o anterior')
     args = parser.parse_args()
+    if args.self_test:
+        return execute(args)
     if args.report:
         path = Path(__file__).resolve().with_name('smartinstaller-report.txt')
+        # Never let a canceled or failed scan appear to be a fresh JSON result.
+        path.with_name('smartinstaller-results.json').unlink(missing_ok=True)
         with path.open('w', encoding='utf-8') as report:
             report.write('SmartInstaller — relatorio local | ' + datetime.now().isoformat(timespec='seconds') + '\n')
             with contextlib.redirect_stdout(Tee(sys.stdout, report)):
@@ -802,7 +806,7 @@ def execute(args):
         assert 'Samsung' in classify([('Samsung API','Samsung','TV','Não informado','Tizen')],['TCP 8060 aberto'],[])
         print('34 verificações de lógica aprovadas (sem rede).')
         return
-    print('SmartInstaller v0.11 LAB — descoberta e diagnóstico (somente leitura)')
+    print('SmartInstaller v0.12 LAB — descoberta e diagnóstico (somente leitura)')
     print('Conecte-se à rede privada autorizada. Sem VPN durante o teste.')
     detected = wifi()
     if detected:
@@ -901,6 +905,7 @@ def execute(args):
                     results.append((ip,[],['ICMP respondeu na segunda tentativa (%.1f ms) — host ativo, tipo a confirmar'%rtt]))
             except Exception:
                 stats['icmp_retry_falhou']+=1
+    print('Hosts recuperados na segunda tentativa:', stats.get('icmp_retry_respondeu',0), flush=True)
     print('Identificando serviços dos hosts encontrados (SSDP e mDNS unicast)...', flush=True)
     refined = []
     with ThreadPoolExecutor(max_workers=6) as pool:
@@ -964,7 +969,7 @@ def execute(args):
     print('Ausência de resposta não prova ausência da TV nem incompatibilidade. Nenhum dado foi enviado pelo scanner.')
     if args.report:
         output = Path(__file__).resolve().with_name('smartinstaller-results.json')
-        payload = export_results(enriched, {'created_at':datetime.now().isoformat(timespec='seconds'), 'consulted':len(hosts), 'responding_hosts':len(results), 'inventory_only':len(enriched)-len(results), 'icmp_hosts':stats.get('icmp_respondeu',0), 'ssdp':dict(ss), 'mdns':dict(ms), 'stats':dict(stats)})
+        payload = export_results(enriched, {'created_at':datetime.now().isoformat(timespec='seconds'), 'consulted':len(hosts), 'complete':True, 'responding_hosts':len(results), 'inventory_only':len(enriched)-len(results), 'icmp_hosts':stats.get('icmp_respondeu',0), 'ssdp':dict(ss), 'mdns':dict(ms), 'stats':dict(stats)})
         try:
             tmp = output.with_suffix('.json.tmp')
             tmp.write_text(json.dumps(payload,ensure_ascii=False,indent=2),encoding='utf-8')
