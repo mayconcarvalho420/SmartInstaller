@@ -1,0 +1,3 @@
+# Campo 008 — TV Box com firmware inconsistente
+
+02/12/2026, v0.13. Atalho e importação mobile confirmados pelo técnico. Busca geral: quatro hosts, um recuperado por segunda tentativa, Box ausente. IP conferido na tela. Ping direto: 4/5 respostas, média 7,461 ms. Busca direcionada: ICMP 38,3 ms, hostname android.local, serviço _androidtvremote._tcp.local. Sem modelo, SDK ou versão real confirmados. TCP 5555 sem resposta. Sem instalação validada. v0.14 adiciona recuperação independente por mDNS/PTR, duas tentativas adicionais ICMP e menor concorrência. Não registrar IP, MAC ou dados de assinante. Não forçar APK neste firmware.
