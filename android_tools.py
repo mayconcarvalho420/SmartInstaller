@@ -66,6 +66,28 @@ def flags(info):
     return out
 
 
+def authorized_devices(raw):
+    """Only explicitly ADB-authorized devices; no automatic network connection."""
+    return [fields[0] for row in raw.splitlines()
+            if len(fields := row.split()) >= 2 and fields[1] == "device"]
+
+
+def choose_authorized():
+    devices = authorized_devices(run("adb","devices","-l"))
+    if not devices:
+        raise RuntimeError("Nenhum dispositivo autorizado. Conecte e autorize a TV pelo procedimento oficial do fabricante.")
+    for i, serial in enumerate(devices,1):
+        print("%d. %s"%(i,serial))
+    try:
+        chosen=int(input("Número da TV conferida presencialmente (0 cancela): "))
+    except ValueError:
+        raise RuntimeError("Seleção inválida.")
+    if not 1 <= chosen <= len(devices):
+        raise RuntimeError("Cancelado ou seleção inválida.")
+    confirmation("Confirmar autorização do cliente e a TV selecionada.")
+    return devices[chosen-1]
+
+
 def check_device(serial):
     rows = run("adb","devices").splitlines()
     if not any(len(r.split()) >= 2 and r.split()[0] == serial and r.split()[1] == "device" for r in rows):
@@ -215,12 +237,13 @@ def self_test():
         pass
     else:
         raise AssertionError("security gate")
-    print("6 verificações de lógica aprovadas (sem equipamento físico).")
+    assert authorized_devices("List of devices attached\nabc device product:tv\ndef unauthorized\nghi offline") == ["abc"]
+    print("7 verificações de lógica aprovadas (sem equipamento físico).")
 
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action",choices=("devices","diagnose","store","install","launch","workflow","self-test"))
+    p.add_argument("action",choices=("devices","diagnose","store","install","launch","workflow","wizard","self-test"))
     p.add_argument("--serial")
     p.add_argument("--certified",action="store_true",help="Certificação Play Protect conferida presencialmente")
     p.add_argument("--apk",type=Path)
@@ -232,11 +255,22 @@ def main():
             self_test();return 0
         if args.action=="devices":
             print(run("adb","devices","-l"));return 0
+        wizard = args.action=="wizard"
+        if wizard:
+            if args.serial or args.certified:
+                raise RuntimeError("No assistente, selecione o aparelho e confirme certificação presencialmente.")
+            args.serial=choose_authorized()
+            args.action="workflow"
         if not args.serial:
             raise RuntimeError("Informe --serial do dispositivo já autorizado.")
         info=diagnose(args.serial)
         print(json.dumps(info,ensure_ascii=False,indent=2))
         if args.action=="diagnose":return 0
+        if wizard:
+            if info["warnings"]:
+                raise RuntimeError("Firmware inconsistente: instalação automática bloqueada. Consulte o fabricante.")
+            confirmation("Na TV, confirme Play Protect certificado em Play Store > Configurações > Sobre. Se não puder confirmar, cancele.")
+            args.certified=True
         approve(info,args.certified)
         print("Alvo selecionado:",info["manufacturer"],info["model"],"| Android",info["release"])
         if args.action=="store":
