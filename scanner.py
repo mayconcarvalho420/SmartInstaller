@@ -370,7 +370,7 @@ def execute(args):
         assert ssdp_location(b'HTTP/1.1 200 OK\r\nLOCATION: http://8.8.8.8/x\r\n\r\n','192.168.1.2',net) is None
         print('5 verificações de lógica aprovadas (sem rede).')
         return
-    print('SmartInstaller v0.6 LAB — descoberta e diagnóstico (somente leitura)')
+    print('SmartInstaller v0.7 LAB — descoberta e diagnóstico (somente leitura)')
     print('Conecte-se à rede privada autorizada. Sem VPN durante o teste.')
     detected = wifi()
     if detected:
