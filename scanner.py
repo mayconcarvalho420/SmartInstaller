@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SmartInstaller v0.7.1 LAB: consultas de leitura a TVs na rede autorizada."""
+"""SmartInstaller v0.8 LAB: consultas de leitura a TVs na rede autorizada."""
 import ctypes as C
 import ipaddress as I
 import json
@@ -12,6 +12,7 @@ from datetime import datetime
 import time
 import struct
 import errno
+import os
 from collections import Counter
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -78,6 +79,9 @@ def error_kind(exc):
         return 'recusada'
     if isinstance(reason, PermissionError) or getattr(reason, 'errno', None) in (errno.EPERM, errno.EACCES):
         return 'permissao'
+    number = getattr(reason, 'errno', None)
+    if isinstance(number, int):
+        return 'errno_%s_%s' % (number, errno.errorcode.get(number, 'DESCONHECIDO'))
     return 'erro_' + type(reason).__name__
 
 
@@ -283,9 +287,62 @@ def compatibility(brand, model, version, platform):
     return 'Compatibilidade não determinada; confirmar plataforma, loja oficial e reprodução.'
 
 
-def probe(ip, locations=(), services=()):
+def icmp_checksum(data):
+    if len(data) % 2:
+        data += b'\0'
+    total = sum(struct.unpack('!%dH' % (len(data)//2), data))
+    while total >> 16:
+        total = (total & 0xffff) + (total >> 16)
+    return (~total) & 0xffff
+
+
+def echo_matches(data, token, seq):
+    # Darwin pode entregar o cabeçalho IPv4; outros sistemas podem omiti-lo.
+    if data and data[0] >> 4 == 4:
+        offset = (data[0] & 15) * 4
+        if offset < 20 or len(data) < offset + 8:
+            return False
+        data = data[offset:]
+    if len(data) < 8:
+        return False
+    kind, code, _, _, received_seq = struct.unpack_from('!BBHHH', data)
+    # Alguns kernels reescrevem o identificador; validar origem, sequência e nonce.
+    return kind == 0 and code == 0 and received_seq == seq and data[8:] == token
+
+
+def icmp_echo(ip, own=None):
+    ip = str(ip)
+    token = b'SI08' + os.urandom(16)
+    seq = 1
+    header = struct.pack('!BBHHH', 8, 0, 0, 0, seq)
+    packet = struct.pack('!BBHHH', 8, 0, icmp_checksum(header + token), 0, seq) + token
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP) as sock:
+            if own is not None:
+                sock.bind((str(own), 0))
+            sock.settimeout(0.8)
+            start = time.monotonic()
+            sock.sendto(packet, (ip, 0))
+            deadline = start + 0.8
+            while time.monotonic() < deadline:
+                sock.settimeout(max(.001, deadline - time.monotonic()))
+                data, addr = sock.recvfrom(2048)
+                if addr[0] == ip and echo_matches(data, token, seq):
+                    return 'respondeu', (time.monotonic()-start)*1000
+            return 'timeout', None
+    except OSError as exc:
+        return error_kind(exc), None
+
+
+def probe(ip, locations=(), services=(), own=None, detailed=False):
     ip = str(ip)
     stats, evidence, identities = Counter(), set(), []
+    ping_status, rtt = icmp_echo(ip, own)
+    stats['icmp_' + ping_status] += 1
+    if rtt is not None:
+        evidence.add('ICMP respondeu (%.1f ms) — host ativo, tipo a confirmar' % rtt)
+    if detailed:
+        print('ICMP', ip, ping_status, flush=True)
     if locations:
         evidence.add('SSDP')
     for service in services:
@@ -299,6 +356,8 @@ def probe(ip, locations=(), services=()):
     for protocol, port, path in PROBES:
         body, status = get(ip, port, path)
         stats[status] += 1
+        if detailed:
+            print('API', protocol, port, path, status, flush=True)
         if status.startswith('HTTP_'):
             evidence.add('%s %s' % (protocol, status))
         elif status == 'recusada':
@@ -321,11 +380,15 @@ def probe(ip, locations=(), services=()):
                 with socket.create_connection((ip, port), timeout=.65):
                     evidence.add('TCP %s aberto' % port)
                     stats['tcp_aberto'] += 1
+                    if detailed:
+                        print('TCP', port, 'aberto', flush=True)
                     if port == 5555:
                         evidence.add('Possível ADB legado; porta aberta não confirma Android. Nenhuma conexão de depuração iniciada.')
             except OSError as exc:
                 status = error_kind(exc)
                 stats['tcp_' + status] += 1
+                if detailed:
+                    print('TCP', port, status, flush=True)
                 # Recusas ficam somente no resumo, não na lista de identificações.
     return ip, identities, sorted(evidence), stats
 
@@ -346,6 +409,7 @@ class Tee:
 
 def main():
     parser = argparse.ArgumentParser(description='SmartInstaller: descoberta na rede privada autorizada')
+    parser.add_argument('--version', action='version', version='SmartInstaller v0.8 LAB')
     parser.add_argument('--target', help='Consultar somente um IPv4 da faixa autorizada')
     parser.add_argument('--self-test', action='store_true')
     parser.add_argument('--shortcut-authorized', action='store_true', help='Modo Atalhos: executar somente apos confirmacao explicita da rede pelo tecnico')
@@ -368,9 +432,16 @@ def execute(args):
         net = I.IPv4Network('192.168.1.0/24')
         assert ssdp_location(b'HTTP/1.1 200 OK\r\nST: roku:ecp\r\n\r\n','192.168.1.2',net) == (0,'roku:ecp')
         assert ssdp_location(b'HTTP/1.1 200 OK\r\nLOCATION: http://8.8.8.8/x\r\n\r\n','192.168.1.2',net) is None
-        print('5 verificações de lógica aprovadas (sem rede).')
+        token = b'SI08-test-token'
+        reply = struct.pack('!BBHHH', 0, 0, 0, 99, 1) + token
+        assert echo_matches(reply, token, 1)
+        assert echo_matches(bytes([0x45]) + b'\0'*19 + reply, token, 1)
+        assert not echo_matches(reply, b'wrong', 1)
+        assert not echo_matches(reply, token, 2)
+        assert icmp_checksum(bytes.fromhex('0800000012340001')) == 0xe5ca
+        print('10 verificações de lógica aprovadas (sem rede).')
         return
-    print('SmartInstaller v0.7.1 LAB — descoberta e diagnóstico (somente leitura)')
+    print('SmartInstaller v0.8 LAB — descoberta e diagnóstico (somente leitura)')
     print('Conecte-se à rede privada autorizada. Sem VPN durante o teste.')
     detected = wifi()
     if detected:
@@ -416,11 +487,13 @@ def execute(args):
             ssdp, ss = a.result()
             mdns, ms = b.result()
     print('SSDP:', dict(ss), '| mDNS:', dict(ms), flush=True)
-    print('Sem resposta multicast pode indicar restrição do iOS ou da rede; prosseguindo por TCP.')
+    if not target:
+        print('Sem resposta multicast pode indicar restrição do iOS ou da rede; prosseguindo por ICMP e TCP.')
+    print('Descoberta ICMP experimental, um pedido por host autorizado.', flush=True)
     hosts = [target] if target else [h for h in net.hosts() if h != own]
     stats, results = Counter(), []
     with ThreadPoolExecutor(max_workers=12) as pool:
-        jobs = [pool.submit(probe, h, ssdp.get(str(h), ()), mdns.get(str(h), ())) for h in hosts]
+        jobs = [pool.submit(probe, h, ssdp.get(str(h), ()), mdns.get(str(h), ()), own, bool(target)) for h in hosts]
         for i, job in enumerate(as_completed(jobs), 1):
             try:
                 ip, identities, evidence, counts = job.result()
@@ -452,6 +525,7 @@ def execute(args):
     print('=== FIM DA LISTA ===')
     print('\nEndereços com identidade ou anúncio via API/UPnP/SSDP:', sum(bool(x[1]) for x in results))
     print('Endereços com respostas sem identidade:', sum(not x[1] for x in results))
+    print('Hosts com resposta ICMP:', stats.get('icmp_respondeu', 0))
     print('Resumo de consultas:', dict(stats))
     print('Recusas TCP isoladas ficam no resumo. UPnP/mDNS e portas abertas não garantem que seja TV ou box.')
     print('Ausência de resposta não prova ausência da TV nem incompatibilidade. Nenhum dado foi enviado pelo scanner.')
