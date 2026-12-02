@@ -163,7 +163,7 @@ def launch_sky(serial):
     result = adb(serial,"shell","am","start","-W","-n",components[0])
     if not re.search(r"^Status:\s*ok\s*$",result,re.M|re.I):
         raise RuntimeError("Abertura não confirmada. Abra manualmente e confira a tela.")
-    print("Aplicativo aberto; ativação e reprodução ainda precisam ser testadas.")
+    print("Aplicativo aberto. Instalação verificada; login e liberação ficam fora do escopo.")
 
 
 def verified_install(serial, args, info):
@@ -183,7 +183,7 @@ def verified_install(serial, args, info):
         result = adb(serial,"install",str(path),timeout=180)
         if not re.search(r"^Success\s*$",result,re.M) or not installed(serial,PACKAGE):
             raise RuntimeError("Instalação não confirmada; consulte o aparelho e a loja oficial.")
-        print("Pacote instalado e presença verificada. Reprodução ainda não validada.")
+        print("Pacote instalado e presença verificada. Abra o aplicativo para aceite técnico.")
 
 
 def open_store(serial, info):
@@ -250,7 +250,7 @@ def main():
             launch_sky(args.serial)
         elif args.action=="workflow":
             if info["sky_package_present"]:
-                confirmation("SKY+ já instalado. Abrir para validar reprodução.")
+                confirmation("SKY+ já instalado. Abrir para conferir a instalação.")
                 launch_sky(args.serial)
             elif args.apk or args.sha256 or args.cert_sha256:
                 verified_install(args.serial,args,info)
@@ -260,8 +260,7 @@ def main():
                 open_store(args.serial,info)
                 confirmation("Após instalar pela loja oficial, confirme para verificar o pacote e abrir.")
                 launch_sky(args.serial)
-        print("Checklist presencial: ativação pelo cliente, canal ao vivo, áudio, tela cheia, estabilidade.")
-        print("Ativação oficial:",ACTIVATION)
+        print("Aceite: confirmar aplicativo instalado e abertura na TV selecionada. Login e liberação do produto são manuais e não fazem parte deste fluxo.")
         return 0
     except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
         print("Operação interrompida:",str(exc),file=sys.stderr);return 1
