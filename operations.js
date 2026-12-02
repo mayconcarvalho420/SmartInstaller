@@ -1,6 +1,6 @@
 'use strict';
 (function(root){
- const VERSION='0.13', KEY='smartinstaller.jobs.v1', PREF='smartinstaller.tech.v1';
+ const VERSION='0.14', KEY='smartinstaller.jobs.v1', PREF='smartinstaller.tech.v1';
  const platforms=['unknown','android','roku','webos','tizen','fire','saphi','other'];
  const routes={
  android:'Na TV, abra a Play Store e instale SKY+. No computador autorizado, o módulo ADB pode abrir a ficha ou instalar APK oficial validado. Não é executado pelo Safari.',
@@ -24,6 +24,7 @@
  else if(/philips/.test(s)){label='Philips — confirmar sistema'}
  else if(/roku|8060 aberto/.test(e+' '+h)){label='Possível Roku'}
  else if(/webos/.test(e)){label='Possível LG / webOS'}
+ else if(/_androidtvremote2?\._tcp\.local/.test(e)){label='Provável Android TV / Box — confirme sistema e firmware'}
  else if(/android|googlecast|airplay|mediaremotetv|multimídia/.test(e+' '+h)){label='Possível receptor multimídia / Android'}
  else if(ids.length){label=text(i.brand)||'Dispositivo anunciado'}
  const normalized=x=>text(x).replace(/^não informado$/i,'');
@@ -42,8 +43,8 @@
  const hit=(cases||[]).find(c=>(m&&c.model&&c.model.toUpperCase()!=='NÃO CONFIRMADO'&&c.model.toUpperCase()===m)||(f&&c.firmware&&c.firmware.toUpperCase()===f));
  return hit||null;
  }
- function diagnose(tv,cases){const hit=findCase(tv,cases);return hit?hit.note:routes[tv.platform]||routes.unknown;}
- function blocked(tv,cases){const hit=findCase(tv,cases);return !!(hit&&['blocked','no_supported_method'].includes(hit.status));}
+ function diagnose(tv,cases){if(tv.platform==='android'&&(tv.firmwareStatus==='inconsistent'||/\bNRD91N\b|test-keys|-eng\b|-userdebug\b/i.test(text(tv.firmware,180))))return 'Firmware antigo ou inconsistente: automação bloqueada neste piloto. Confirme versão, certificação e suporte oficial.';const hit=findCase(tv,cases);return hit?hit.note:routes[tv.platform]||routes.unknown;}
+ function blocked(tv,cases){const hit=findCase(tv,cases);return !!(hit&&['blocked','no_supported_method'].includes(hit.status))||tv.platform==='android'&&(tv.firmwareStatus==='inconsistent'||/\bNRD91N\b|test-keys|-eng\b|-userdebug\b/i.test(text(tv.firmware,180)));}
  function accept(x){return !!(x.authorized&&x.started&&x.installed&&x.opened&&platforms.includes(x.platform)&&x.platform!=='unknown')}
  function internal(v,n){let s=text(v,n);if(!/^[A-Za-z0-9_-]*$/.test(s)||/^\d{11}$/.test(s))throw Error('Use referência interna sem CPF, espaços ou dados pessoais.');return s;}
  function normalizeJob(j){
