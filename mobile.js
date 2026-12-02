@@ -3,10 +3,10 @@ const $=id=>document.getElementById(id), O=SmartOps;
 let catalog=[], release=null, selected=null, after=0, started=false, sessionSaved=false;
 const node=(tag,value,parent)=>{const e=document.createElement(tag);e.textContent=value;parent.appendChild(e);return e};
 function show(id,value=true){$(id).hidden=!value}
-function tv(){return {brand:$('brand').value.trim(),model:$('model').value.trim(),platform:$('platform').value,firmware:selected?.firmware||''}}
+function tv(){return {brand:$('brand').value.trim(),model:$('model').value.trim(),platform:$('platform').value,firmware:$('firmware').value.trim()||selected?.firmware||'',firmwareStatus:$('firmwareStatus').value}}
 function resetInstall(){started=false;sessionSaved=false;$('auth').checked=false;$('installed').checked=false;$('opened').checked=false;$('route').replaceChildren();$('saved').textContent='';show('accept',false);show('pending',false);$('finish').disabled=false;$('savepending').disabled=false}
-function refresh(){const d=tv();$('diagnosis').textContent=O.diagnose(d,catalog);$('installbtn').disabled=!$('auth').checked||d.platform==='unknown'||sessionSaved||O.blocked(d,catalog);}
-function select(d){selected=d;resetInstall();$('brand').value=d.brand||'';$('model').value=d.model||'';$('platform').value=d.platform||'unknown';$('selected').textContent=d.label+(d.ip?' • '+d.ip:'');$('identity').open=d.platform==='unknown'||!d.model;show('install');refresh();$('install').scrollIntoView({behavior:'smooth'});}
+function refresh(){const d=tv();show('androidcheck',d.platform==='android');$('diagnosis').textContent=O.diagnose(d,catalog);$('installbtn').disabled=!$('auth').checked||d.platform==='unknown'||sessionSaved||O.blocked(d,catalog)||d.platform==='android'&&d.firmwareStatus!=='certified';}
+function select(d){selected=d;resetInstall();$('brand').value=d.brand||'';$('model').value=d.model||'';$('platform').value=d.platform||'unknown';$('firmware').value=d.firmware||'';$('firmwareStatus').value='unknown';$('selected').textContent=d.label+(d.ip?' • '+d.ip:'');$('identity').open=d.platform==='unknown'||!d.model;show('install');refresh();$('install').scrollIntoView({behavior:'smooth'});}
 function clearScan(){selected=null;resetInstall();show('install',false);$('devices').replaceChildren();$('others').replaceChildren();show('otherdevices',false);}
 function display(raw){
  const scan=O.parseScan(raw,after);clearScan();
@@ -19,14 +19,14 @@ function display(raw){
  }
 }
 function load(raw){try{if(raw.length>2*1024*1024)throw Error('Arquivo excede 2 MB.');display(raw)}catch(e){clearScan();$('scanstatus').textContent=e.message}}
-$('search').onclick=()=>{if(!release||release.version!==O.VERSION){$('scanstatus').textContent='Confira a versão em Configuração antes de buscar.';return}if(!confirm('Possui autorização para diagnosticar a rede atual?'))return;clearScan();after=Date.now();$('scanstatus').textContent='Escaneamento solicitado. Ao terminar no a-Shell, volte e cole ou importe o JSON.';location.href='shortcuts://run-shortcut?name=SmartInstaller%20Scan';};
+$('search').onclick=()=>{if(!release||release.version!==O.VERSION){$('scanstatus').textContent='Confira a versão em Configuração antes de buscar.';return}if(!confirm('Possui autorização para diagnosticar a rede atual?'))return;clearScan();after=Date.now();$('scanstatus').textContent='Busca ampliada iniciada. Pode demorar mais. Ao terminar, volte e cole ou importe o JSON.';location.href='shortcuts://run-shortcut?name=SmartInstaller%20Scan';};
 $('paste').onclick=async()=>{try{load(await navigator.clipboard.readText())}catch(e){const value=prompt('Cole aqui o conteúdo do arquivo JSON do scanner.');if(value)load(value)}};
 $('file').onchange=async()=>{const f=$('file').files[0];if(!f)return;try{if(f.size>2*1024*1024)throw Error('Arquivo excede 2 MB.');load(await f.text())}catch(e){$('scanstatus').textContent=e.message}finally{$('file').value=''}};
 $('manual').onclick=()=>select({label:'TV selecionada presencialmente',platform:'unknown'});
-for(const id of ['brand','model','platform'])$(id).onchange=()=>{resetInstall();refresh()};
+for(const id of ['brand','model','platform','firmware','firmwareStatus'])$(id).onchange=()=>{resetInstall();refresh()};
 $('auth').onchange=()=>{if(!$('auth').checked){started=false;show('accept',false);$('route').replaceChildren();$('installed').checked=false;$('opened').checked=false}refresh()};
-$('installbtn').onclick=()=>{if(!$('auth').checked||tv().platform==='unknown'||sessionSaved||O.blocked(tv(),catalog))return;started=true;$('route').replaceChildren();node('p',O.diagnose(tv(),catalog),$('route'));node('p',O.routes[tv().platform],$('route'));
- if(tv().platform==='android'){const a=node('a','Módulo Android para computador',$('route'));a.href='https://github.com/mayconcarvalho420/SmartInstaller/blob/main/android_tools.py';a.target='_blank';a.rel='noopener';node('p','Em computador, com TV autorizada e certificação conferida: python android_tools.py workflow --serial ID_DO_APARELHO --certified',$('route'))}
+$('installbtn').onclick=()=>{if(!$('auth').checked||tv().platform==='unknown'||sessionSaved||O.blocked(tv(),catalog)||tv().platform==='android'&&tv().firmwareStatus!=='certified')return;started=true;$('route').replaceChildren();node('p',O.diagnose(tv(),catalog),$('route'));node('p',O.routes[tv().platform],$('route'));
+ if(tv().platform==='android'){const a=node('a','Módulo Android para computador',$('route'));a.href='https://github.com/mayconcarvalho420/SmartInstaller/blob/bdea17fe734b21aa172920f12e100798d13ba33f/android_tools.py';a.target='_blank';a.rel='noopener';node('p','No computador com ADB autorizado, execute: python android_tools.py wizard. Escolha a TV e confirme a certificação.',$('route'))}
  const b=node('button','Instalação realizada / conferir abertura',$('route'));b.onclick=()=>{if(started&&$('auth').checked){show('accept');$('accept').scrollIntoView({behavior:'smooth'})}};
  node('small','Esta etapa orienta a instalação. O navegador não instala o aplicativo remotamente.',$('route'));
 };
