@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SmartInstaller v0.13 LAB: consultas de leitura a TVs na rede autorizada."""
+"""SmartInstaller v0.14 LAB: consultas de leitura a TVs na rede autorizada."""
 import ctypes as C
 import ipaddress as I
 import json
@@ -311,7 +311,7 @@ def echo_matches(data, token, seq):
     return kind == 0 and code == 0 and received_seq == seq and data[8:] == token
 
 
-def icmp_echo(ip, own=None):
+def icmp_echo(ip, own=None, timeout=0.8):
     ip = str(ip)
     token = b'SI08' + os.urandom(16)
     seq = 1
@@ -321,10 +321,10 @@ def icmp_echo(ip, own=None):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP) as sock:
             if own is not None:
                 sock.bind((str(own), 0))
-            sock.settimeout(0.8)
+            sock.settimeout(timeout)
             start = time.monotonic()
             sock.sendto(packet, (ip, 0))
-            deadline = start + 0.8
+            deadline = start + timeout
             while time.monotonic() < deadline:
                 sock.settimeout(max(.001, deadline - time.monotonic()))
                 data, addr = sock.recvfrom(2048)
@@ -477,12 +477,45 @@ def direct_services(ip, own):
     return found, stats
 
 
+def recover_host(ip, own):
+    """Recover silent hosts via spaced ICMP or direct read-only service queries."""
+    ip = str(ip)
+    stats, evidence = Counter(), set()
+    # Two additional attempts after the initial scan, without a TCP burst.
+    for attempt in (2, 3):
+        status, rtt = icmp_echo(ip, own, timeout=1.3)
+        stats['icmp_retry_'+status] += 1
+        if rtt is not None:
+            stats['icmp_respondeu'] += 1
+            evidence.add('ICMP respondeu na tentativa %d (%.1f ms) — host ativo, tipo a confirmar' % (attempt,rtt))
+            break
+        if attempt == 2:
+            time.sleep(.18)
+    # Do not require ICMP success to query local service advertisements.
+    services, counts = direct_services(ip,own)
+    stats.update(counts)
+    for service in services:
+        evidence.add('mDNS unicast '+service)
+    if services:
+        stats['recuperacao_mdns_respondeu'] += 1
+    if not evidence:
+        names, state = local_ptr(ip,own)
+        stats['recuperacao_ptr_'+state] += 1
+        if names:
+            evidence.add('PTR mDNS unicast respondeu — nome de rede anunciado')
+    if evidence:
+        stats['hosts_recuperados'] += 1
+    return ip, [], sorted(evidence), stats
+
+
 def refine_identity(ip, own, net, identities, evidence):
     ids, ev, stats = list(identities), set(evidence), Counter()
     locations, s = ssdp_unicast(ip,own,net)
     stats.update(s)
-    services, s = direct_services(ip,own)
-    stats.update(s)
+    services = {x[len('mDNS unicast '):] for x in ev if x.startswith('mDNS unicast ') and x[len('mDNS unicast '):] in SERVICES}
+    if not services:
+        services, s = direct_services(ip,own)
+        stats.update(s)
     if locations:
         ev.add('SSDP unicast respondeu')
     for service in services:
@@ -662,7 +695,7 @@ def export_results(results, metadata):
     for ip, identities, evidence, names in results:
         devices.append({'ip':ip, 'identities':[dict(zip(('protocol','brand','model','version','platform'), row), diagnosis=compatibility(*row[1:])) for row in identities],
                         'evidence':evidence, 'hostnames':names, 'classification':classify(identities,evidence,names)})
-    return dict(metadata, schema='smartinstaller.scan.v1', version='0.13', devices=devices)
+    return dict(metadata, schema='smartinstaller.scan.v1', version='0.14', devices=devices)
 
 
 def probe(ip, locations=(), services=(), own=None, detailed=False):
@@ -740,7 +773,7 @@ class Tee:
 
 def main():
     parser = argparse.ArgumentParser(description='SmartInstaller: descoberta na rede privada autorizada')
-    parser.add_argument('--version', action='version', version='SmartInstaller v0.13 LAB')
+    parser.add_argument('--version', action='version', version='SmartInstaller v0.14 LAB')
     parser.add_argument('--target', help='Consultar somente um IPv4 da faixa autorizada')
     parser.add_argument('--self-test', action='store_true')
     parser.add_argument('--shortcut-authorized', action='store_true', help='Modo Atalhos: executar somente apos confirmacao explicita da rede pelo tecnico')
@@ -806,7 +839,7 @@ def execute(args):
         assert 'Samsung' in classify([('Samsung API','Samsung','TV','Não informado','Tizen')],['TCP 8060 aberto'],[])
         print('34 verificações de lógica aprovadas (sem rede).')
         return
-    print('SmartInstaller v0.13 LAB — descoberta e diagnóstico (somente leitura)')
+    print('SmartInstaller v0.14 LAB — descoberta e diagnóstico (somente leitura)')
     print('Conecte-se à rede privada autorizada. Sem VPN durante o teste.')
     detected = wifi()
     if detected:
@@ -871,7 +904,7 @@ def execute(args):
     print('Descoberta ICMP experimental, um pedido por host autorizado.', flush=True)
     hosts = [target] if target else [h for h in net.hosts() if h != own]
     stats, results = Counter(), []
-    with ThreadPoolExecutor(max_workers=12) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         jobs = [pool.submit(probe, h, ssdp.get(str(h), ()), mdns.get(str(h), ()), own, bool(target)) for h in hosts]
         for i, job in enumerate(as_completed(jobs), 1):
             try:
@@ -890,22 +923,23 @@ def execute(args):
                 stats['falha_' + type(exc).__name__] += 1
             if i % 20 == 0 or i == len(hosts):
                 print('Consultados: %d/%d' % (i, len(hosts)), flush=True)
-    print('\nSegunda tentativa ICMP nos endereços sem evidência...', flush=True)
+    print('\nRecuperação: ICMP espaçado e mDNS direto mesmo sem ping...', flush=True)
     known={ip for ip,ids,ev in results}
     missing=[h for h in hosts if str(h) not in known]
-    with ThreadPoolExecutor(max_workers=12) as pool:
-        retry={pool.submit(icmp_echo,h,own):str(h) for h in missing}
-        for job in as_completed(retry):
-            ip=retry[job]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        retry={pool.submit(recover_host,h,own):str(h) for h in missing}
+        for index,job in enumerate(as_completed(retry),1):
             try:
-                status,rtt=job.result()
-                stats['icmp_retry_'+status]+=1
-                if rtt is not None:
-                    stats['icmp_respondeu']+=1
-                    results.append((ip,[],['ICMP respondeu na segunda tentativa (%.1f ms) — host ativo, tipo a confirmar'%rtt]))
-            except Exception:
-                stats['icmp_retry_falhou']+=1
-    print('Hosts recuperados na segunda tentativa:', stats.get('icmp_retry_respondeu',0), flush=True)
+                ip,ids,ev,counts=job.result()
+                stats.update(counts)
+                if ev:
+                    results.append((ip,ids,ev))
+                    print('Recuperado:',ip,'|','; '.join(ev),flush=True)
+            except Exception as exc:
+                stats['recuperacao_falhou_'+type(exc).__name__]+=1
+            if index%20==0 or index==len(missing):
+                print('Recuperação: %d/%d'%(index,len(missing)),flush=True)
+    print('Hosts recuperados:',stats.get('hosts_recuperados',0),flush=True)
     print('Identificando serviços dos hosts encontrados (SSDP e mDNS unicast)...', flush=True)
     refined = []
     with ThreadPoolExecutor(max_workers=6) as pool:
