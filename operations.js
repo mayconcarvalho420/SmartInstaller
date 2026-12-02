@@ -37,11 +37,13 @@
  if(d.devices.some(x=>!x||!privateIP(x.ip)||!Array.isArray(x.identities)||!Array.isArray(x.evidence)||!Array.isArray(x.hostnames)))throw Error('Formato de equipamento inválido.');
  return {...d,devices:d.devices.map(infer)};
  }
- function diagnose(tv,cases){
+ function findCase(tv,cases){
  const m=text(tv.model).toUpperCase(),f=text(tv.firmware).toUpperCase();
  const hit=(cases||[]).find(c=>(m&&c.model&&c.model.toUpperCase()!=='NÃO CONFIRMADO'&&c.model.toUpperCase()===m)||(f&&c.firmware&&c.firmware.toUpperCase()===f));
- return hit?hit.note:routes[tv.platform]||routes.unknown;
+ return hit||null;
  }
+ function diagnose(tv,cases){const hit=findCase(tv,cases);return hit?hit.note:routes[tv.platform]||routes.unknown;}
+ function blocked(tv,cases){const hit=findCase(tv,cases);return !!(hit&&['blocked','no_supported_method'].includes(hit.status));}
  function accept(x){return !!(x.authorized&&x.started&&x.installed&&x.opened&&platforms.includes(x.platform)&&x.platform!=='unknown')}
  function internal(v,n){let s=text(v,n);if(!/^[A-Za-z0-9_-]*$/.test(s)||/^\d{11}$/.test(s))throw Error('Use referência interna sem CPF, espaços ou dados pessoais.');return s;}
  function normalizeJob(j){
@@ -53,6 +55,6 @@
  function mergeJobs(old,incoming){const m=new Map(old.map(x=>[x.id,x]));for(const x of incoming.map(normalizeJob)){if(!m.has(x.id))m.set(x.id,x)}return [...m.values()].sort((a,b)=>b.date.localeCompare(a.date))}
  function summary(jobs){return {total:jobs.length,installed:jobs.filter(x=>x.status==='installed').length,pending:jobs.filter(x=>x.status==='pending').length}}
  function validRelease(r){return r&&r.schema==='smartinstaller.release.v1'&&/^\d+\.\d+(\.\d+)?$/.test(r.version)&&/^[a-f0-9]{40}$/.test(r.scanner_commit)&&/^[a-f0-9]{40}$/.test(r.android_commit)}
- const api={VERSION,KEY,PREF,platforms,routes,parseScan,infer,diagnose,accept,internal,normalizeJob,readJobs,saveJobs,mergeJobs,summary,validRelease};
+ const api={VERSION,KEY,PREF,platforms,routes,parseScan,infer,diagnose,blocked,accept,internal,normalizeJob,readJobs,saveJobs,mergeJobs,summary,validRelease};
  if(typeof module!=='undefined')module.exports=api;else root.SmartOps=api;
 })(typeof globalThis!=='undefined'?globalThis:this);
