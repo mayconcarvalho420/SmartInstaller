@@ -399,12 +399,14 @@ def classify(identities, evidence, names):
     hints = hostname_hints(names)
     if any('roku' in row[1].lower() or 'roku' in row[4].lower() for row in identities):
         return 'Roku detectado por anúncio de rede — TV ou player a confirmar'
+    if identities:
+        return 'Identidade anunciada por protocolo: ' + identities[0][1] + ' / ' + identities[0][2] + ' (confirmar tipo/modelo)'
+    if any('Somente inventário' in x for x in evidence):
+        return 'Somente inventário DHCP — atividade e identidade não confirmadas'
     if any('Serviço Roku anunciado' in x or '_roku._tcp.local' in x for x in evidence):
         return 'Roku provável — serviço mDNS anunciado; confirmar tipo e modelo'
     if any('TCP 8060 aberto' in x for x in evidence):
         return 'Possível Roku — porta 8060 aberta; confirmação necessária'
-    if identities:
-        return 'Identidade anunciada por protocolo: ' + identities[0][1] + ' / ' + identities[0][2] + ' (confirmar tipo/modelo)'
     if any('Candidato Android' in x or 'Possível ADB' in x or '_androidtvremote' in x or '_adb.' in x or '_adb-tls-connect.' in x for x in evidence):
         return 'Candidato Android / box — não confirmado'
     if any('Google Cast' in x or '_googlecast.' in x or '_airplay.' in x for x in evidence):
@@ -796,7 +798,9 @@ def execute(args):
         assert 'SMB' in classify([],['TCP 445 aberto — possível serviço SMB, não confirma Windows'],[])
         assert netbios_names(b'invalid',42)==[]
         assert netbios_names(struct.pack('!6H',43,0x8000,0,0,0,0),42)==[]
-        print('32 verificações de lógica aprovadas (sem rede).')
+        assert 'Somente inventário DHCP' in classify([],['Somente inventário — não respondeu ao scanner'],['android.local'])
+        assert 'Samsung' in classify([('Samsung API','Samsung','TV','Não informado','Tizen')],['TCP 8060 aberto'],[])
+        print('34 verificações de lógica aprovadas (sem rede).')
         return
     print('SmartInstaller v0.11 LAB — descoberta e diagnóstico (somente leitura)')
     print('Conecte-se à rede privada autorizada. Sem VPN durante o teste.')
@@ -935,7 +939,7 @@ def execute(args):
             combined.append((ip,[],ev+['Somente inventário — não respondeu ao scanner'],names))
     enriched=combined
     enriched.sort(key=lambda item: I.IPv4Address(item[0]))
-    print('\n=== LISTA FINAL DE ENDEREÇOS COM RESPOSTA ===')
+    print('\n=== LISTA FINAL DE ENDEREÇOS COM RESPOSTA OU INVENTÁRIO ===')
     if not enriched:
         print('Nenhum endereço com resposta ou inventário reconhecido.')
     for ip, identities, evidence, names in enriched:
@@ -960,7 +964,7 @@ def execute(args):
     print('Ausência de resposta não prova ausência da TV nem incompatibilidade. Nenhum dado foi enviado pelo scanner.')
     if args.report:
         output = Path(__file__).resolve().with_name('smartinstaller-results.json')
-        payload = export_results(enriched, {'created_at':datetime.now().isoformat(timespec='seconds'), 'consulted':len(hosts), 'icmp_hosts':stats.get('icmp_respondeu',0), 'ssdp':dict(ss), 'mdns':dict(ms), 'stats':dict(stats)})
+        payload = export_results(enriched, {'created_at':datetime.now().isoformat(timespec='seconds'), 'consulted':len(hosts), 'responding_hosts':len(results), 'inventory_only':len(enriched)-len(results), 'icmp_hosts':stats.get('icmp_respondeu',0), 'ssdp':dict(ss), 'mdns':dict(ms), 'stats':dict(stats)})
         try:
             tmp = output.with_suffix('.json.tmp')
             tmp.write_text(json.dumps(payload,ensure_ascii=False,indent=2),encoding='utf-8')
