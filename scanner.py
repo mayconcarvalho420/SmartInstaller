@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SmartInstaller v0.12 LAB: consultas de leitura a TVs na rede autorizada."""
+"""SmartInstaller v0.13 LAB: consultas de leitura a TVs na rede autorizada."""
 import ctypes as C
 import ipaddress as I
 import json
@@ -662,7 +662,7 @@ def export_results(results, metadata):
     for ip, identities, evidence, names in results:
         devices.append({'ip':ip, 'identities':[dict(zip(('protocol','brand','model','version','platform'), row), diagnosis=compatibility(*row[1:])) for row in identities],
                         'evidence':evidence, 'hostnames':names, 'classification':classify(identities,evidence,names)})
-    return dict(metadata, schema='smartinstaller.scan.v1', version='0.12', devices=devices)
+    return dict(metadata, schema='smartinstaller.scan.v1', version='0.13', devices=devices)
 
 
 def probe(ip, locations=(), services=(), own=None, detailed=False):
@@ -740,7 +740,7 @@ class Tee:
 
 def main():
     parser = argparse.ArgumentParser(description='SmartInstaller: descoberta na rede privada autorizada')
-    parser.add_argument('--version', action='version', version='SmartInstaller v0.12 LAB')
+    parser.add_argument('--version', action='version', version='SmartInstaller v0.13 LAB')
     parser.add_argument('--target', help='Consultar somente um IPv4 da faixa autorizada')
     parser.add_argument('--self-test', action='store_true')
     parser.add_argument('--shortcut-authorized', action='store_true', help='Modo Atalhos: executar somente apos confirmacao explicita da rede pelo tecnico')
@@ -806,7 +806,7 @@ def execute(args):
         assert 'Samsung' in classify([('Samsung API','Samsung','TV','Não informado','Tizen')],['TCP 8060 aberto'],[])
         print('34 verificações de lógica aprovadas (sem rede).')
         return
-    print('SmartInstaller v0.12 LAB — descoberta e diagnóstico (somente leitura)')
+    print('SmartInstaller v0.13 LAB — descoberta e diagnóstico (somente leitura)')
     print('Conecte-se à rede privada autorizada. Sem VPN durante o teste.')
     detected = wifi()
     if detected:
