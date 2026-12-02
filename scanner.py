@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SmartInstaller v0.9 LAB: consultas de leitura a TVs na rede autorizada."""
+"""SmartInstaller v0.10 LAB: consultas de leitura a TVs na rede autorizada."""
 import ctypes as C
 import ipaddress as I
 import json
@@ -396,15 +396,109 @@ def hostname_hints(names):
 
 def classify(identities, evidence, names):
     hints = hostname_hints(names)
+    if any('roku' in row[1].lower() or 'roku' in row[4].lower() for row in identities):
+        return 'Roku detectado por anúncio de rede — TV ou player a confirmar'
+    if any('Serviço Roku anunciado' in x or '_roku._tcp.local' in x for x in evidence):
+        return 'Roku provável — serviço mDNS anunciado; confirmar tipo e modelo'
+    if any('TCP 8060 aberto' in x for x in evidence):
+        return 'Possível Roku — porta 8060 aberta; confirmação necessária'
     if identities:
-        return 'Identidade anunciada por protocolo (confirmar tipo/modelo)'
-    if any('Candidato Android' in x or 'Possível ADB' in x for x in evidence):
+        return 'Identidade anunciada por protocolo: ' + identities[0][1] + ' / ' + identities[0][2] + ' (confirmar tipo/modelo)'
+    if any('Candidato Android' in x or 'Possível ADB' in x or '_androidtvremote' in x or '_adb.' in x or '_adb-tls-connect.' in x for x in evidence):
         return 'Candidato Android / box — não confirmado'
-    if any('Google Cast' in x or '_airplay.' in x for x in evidence):
+    if any('Google Cast' in x or '_googlecast.' in x or '_airplay.' in x for x in evidence):
         return 'Receptor multimídia possível — não confirmado'
     if hints:
         return 'Fabricante sugerido pelo hostname: ' + ', '.join(hints) + ' (não confirmado)'
     return 'Host sem identidade — tipo desconhecido'
+
+
+def ssdp_unicast(ip, own, net):
+    """Standard UPnP unicast discovery, only for already responding LAN hosts."""
+    hits, states = set(), Counter()
+    targets = ('roku:ecp', 'upnp:rootdevice', 'urn:dial-multiscreen-org:service:dial:1',
+               'urn:schemas-upnp-org:device:MediaRenderer:1')
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind((str(own), 0))
+            sock.connect((str(ip),1900))
+            for st in targets:
+                msg = 'M-SEARCH * HTTP/1.1\r\nHOST: %s:1900\r\nMAN: "ssdp:discover"\r\nST: %s\r\n\r\n' % (ip,st)
+                sock.send(msg.encode('ascii'))
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline and len(hits) < 8:
+                sock.settimeout(max(.001, deadline-time.monotonic()))
+                try:
+                    data = sock.recv(8192)
+                except socket.timeout:
+                    break
+                loc = ssdp_location(data,str(ip),net)
+                if loc:
+                    hits.add(loc)
+        states['ssdp_unicast_respondeu' if hits else 'ssdp_unicast_sem_resposta'] += 1
+    except OSError as exc:
+        states['ssdp_unicast_'+error_kind(exc)] += 1
+    return hits, states
+
+
+def direct_services(ip, own):
+    """Query service types by unicast; record types, not personal instance names."""
+    found, stats = set(), Counter()
+    queries = {100+i: service for i,service in enumerate(SERVICES)}
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind((str(own),0))
+            sock.connect((str(ip),5353))
+            for ident, service in queries.items():
+                sock.send(dns_query(service,ident))
+            deadline = time.monotonic()+1.1
+            while time.monotonic() < deadline:
+                sock.settimeout(max(.001,deadline-time.monotonic()))
+                try:
+                    data = sock.recv(8192)
+                except socket.timeout:
+                    break
+                service = mdns_service(data,queries)
+                if service:
+                    found.add(service)
+        stats['mdns_servicos_respondeu' if found else 'mdns_servicos_sem_resposta'] += 1
+    except OSError as exc:
+        stats['mdns_servicos_'+error_kind(exc)] += 1
+    return found, stats
+
+
+def refine_identity(ip, own, net, identities, evidence):
+    ids, ev, stats = list(identities), set(evidence), Counter()
+    locations, s = ssdp_unicast(ip,own,net)
+    stats.update(s)
+    services, s = direct_services(ip,own)
+    stats.update(s)
+    if locations:
+        ev.add('SSDP unicast respondeu')
+    for service in services:
+        ev.add('mDNS unicast '+service)
+    if (0,'roku:ecp') in locations:
+        if not any('roku' in row[3].lower() or 'roku' in row[4].lower() for row in ids):
+            ids.append(('SSDP unicast','Roku','Não informado','Não informado','Roku OS (anunciado)'))
+    elif '_roku._tcp.local' in services:
+        ev.add('Serviço Roku anunciado por mDNS')
+    for port,path in sorted(locations)[:8]:
+        if not port:
+            continue
+        body,status = get(ip,port,path)
+        stats['ssdp_unicast_desc_'+status] += 1
+        for maker,model,kind in upnp_info(body) or ():
+            row = ('UPnP unicast',maker,model,'Não informado',kind)
+            if row not in ids:
+                ids.append(row)
+    # Only a TCP handshake, no ECP command or HTTP request to port 8060.
+    try:
+        with socket.create_connection((ip,8060),timeout=.8,source_address=(str(own),0)):
+            ev.add('TCP 8060 aberto — possível Roku; não confirma identidade')
+            stats['roku_porta_aberta'] += 1
+    except OSError as exc:
+        stats['roku_porta_'+error_kind(exc)] += 1
+    return ids, sorted(ev), stats
 
 
 def enrich(ip, own, server):
@@ -421,7 +515,7 @@ def export_results(results, metadata):
     for ip, identities, evidence, names in results:
         devices.append({'ip':ip, 'identities':[dict(zip(('protocol','brand','model','version','platform'), row), diagnosis=compatibility(*row[1:])) for row in identities],
                         'evidence':evidence, 'hostnames':names, 'classification':classify(identities,evidence,names)})
-    return dict(metadata, schema='smartinstaller.scan.v1', version='0.9', devices=devices)
+    return dict(metadata, schema='smartinstaller.scan.v1', version='0.10', devices=devices)
 
 
 def probe(ip, locations=(), services=(), own=None, detailed=False):
@@ -499,7 +593,7 @@ class Tee:
 
 def main():
     parser = argparse.ArgumentParser(description='SmartInstaller: descoberta na rede privada autorizada')
-    parser.add_argument('--version', action='version', version='SmartInstaller v0.9 LAB')
+    parser.add_argument('--version', action='version', version='SmartInstaller v0.10 LAB')
     parser.add_argument('--target', help='Consultar somente um IPv4 da faixa autorizada')
     parser.add_argument('--self-test', action='store_true')
     parser.add_argument('--shortcut-authorized', action='store_true', help='Modo Atalhos: executar somente apos confirmacao explicita da rede pelo tecnico')
@@ -541,9 +635,15 @@ def execute(args):
         assert 'não confirmado' in classify([],[],['aiwa-tv.local'])
         assert 'desconhecido' in classify([],['ICMP respondeu'],[])
         assert export_results([('192.168.1.11',[],['ICMP respondeu'],[])],{})['devices'][0]['ip']=='192.168.1.11'
-        print('18 verificações de lógica aprovadas (sem rede).')
+        assert 'Roku detectado' in classify([('SSDP unicast','Roku','Não informado','Não informado','Roku OS (anunciado)')],[],[])
+        assert 'Possível Roku' in classify([],['TCP 8060 aberto — possível Roku; não confirma identidade'],[])
+        assert 'Roku provável' in classify([],['mDNS unicast _roku._tcp.local'],[])
+        assert 'Android' in classify([],['mDNS unicast _androidtvremote2._tcp.local'],[])
+        assert 'Receptor' in classify([],['mDNS unicast _googlecast._tcp.local'],[])
+        assert 'desconhecido' in classify([],['ICMP respondeu'],['x01200example.local'])
+        print('24 verificações de lógica aprovadas (sem rede).')
         return
-    print('SmartInstaller v0.9 LAB — descoberta e diagnóstico (somente leitura)')
+    print('SmartInstaller v0.10 LAB — descoberta e diagnóstico (somente leitura)')
     print('Conecte-se à rede privada autorizada. Sem VPN durante o teste.')
     detected = wifi()
     if detected:
@@ -623,6 +723,19 @@ def execute(args):
                 stats['falha_' + type(exc).__name__] += 1
             if i % 20 == 0 or i == len(hosts):
                 print('Consultados: %d/%d' % (i, len(hosts)), flush=True)
+    print('\nIdentificando serviços dos hosts encontrados (SSDP e mDNS unicast)...', flush=True)
+    refined = []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        pending = {pool.submit(refine_identity, ip, own, net, ids, ev):(ip,ids,ev) for ip,ids,ev in results}
+        for job in as_completed(pending):
+            ip,ids,ev = pending[job]
+            try:
+                ids,ev,counts = job.result()
+                stats.update(counts)
+            except Exception as exc:
+                stats['identificacao_unicast_falhou_'+type(exc).__name__] += 1
+            refined.append((ip,ids,ev))
+    results = refined
     print('\nConsultando nomes de rede dos endereços encontrados (UDP unicast)...', flush=True)
     enriched = []
     with ThreadPoolExecutor(max_workers=6) as pool:
@@ -650,6 +763,8 @@ def execute(args):
             print('  Identidade desconhecida (não necessariamente TV)')
         print('  Hostname:', ', '.join(names) or 'Não informado')
         print('  Classificação:', classify(identities, evidence, names))
+        for row in identities:
+            print('  Diagnóstico SKY+:', compatibility(*row[1:]))
         print('  Evidências:', '; '.join(evidence) or 'Identidade via protocolo')
     print('=== FIM DA LISTA ===')
     print('\nEndereços com identidade ou anúncio via API/UPnP/SSDP:', sum(bool(x[1]) for x in results))
