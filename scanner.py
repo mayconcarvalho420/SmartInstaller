@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SmartInstaller v0.8 LAB: consultas de leitura a TVs na rede autorizada."""
+"""SmartInstaller v0.9 LAB: consultas de leitura a TVs na rede autorizada."""
 import ctypes as C
 import ipaddress as I
 import json
@@ -334,6 +334,96 @@ def icmp_echo(ip, own=None):
         return error_kind(exc), None
 
 
+def ptr_answers(data, ident, question):
+    """Parse bounded legacy-unicast DNS/mDNS PTR answers, not arbitrary strings."""
+    try:
+        rxid, flags, qd, an, ns, ar = struct.unpack_from('!6H', data)
+        if rxid != ident or not flags & 0x8000 or flags & 0x020f or qd != 1 or an > 64:
+            return []
+        name, pos = read_dns_name(data, 12)
+        if name != question or struct.unpack_from('!HH', data, pos) != (12, 1):
+            return []
+        pos += 4
+        out = []
+        for _ in range(an):
+            owner, pos = read_dns_name(data, pos)
+            typ, cls, ttl, size = struct.unpack_from('!HHIH', data, pos)
+            pos += 10
+            if pos + size > len(data):
+                return []
+            if owner == question and typ == 12 and cls & 0x7fff == 1 and ttl:
+                value, end = read_dns_name(data, pos)
+                if end == pos + size and value and len(value) <= 253:
+                    out.append(clean(value))
+            pos += size
+        return sorted(set(out))
+    except (ValueError, struct.error, UnicodeError):
+        return []
+
+
+def local_ptr(ip, own, server=None):
+    # Default: send only to the responding host, never public DNS.
+    question = I.IPv4Address(ip).reverse_pointer
+    ident = int.from_bytes(os.urandom(2), 'big')
+    destination = str(server or ip)
+    port = 53 if server else 5353
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind((str(own), 0))
+            sock.connect((destination, port))
+            sock.settimeout(0.65)
+            query = dns_query(question, ident)
+            if server:
+                query = query[:2] + b'\x01\x00' + query[4:]
+            sock.send(query)
+            names = ptr_answers(sock.recv(4096), ident, question)
+            return names, 'respondeu' if names else 'sem_PTR'
+    except OSError as exc:
+        return [], error_kind(exc)
+
+
+def hostname_hints(names):
+    # Names may be user-configured: never treat these as confirmed identity.
+    import re
+    known = ('aiwa', 'philips', 'samsung', 'roku', 'semp', 'tcl', 'philco', 'aoc', 'hisense', 'lg')
+    found = []
+    for name in names:
+        for brand in known:
+            if re.search(r'(?:^|[^a-z0-9])' + brand + r'(?:$|[^a-z])', name.lower()):
+                found.append(brand.upper())
+    return sorted(set(found))
+
+
+def classify(identities, evidence, names):
+    hints = hostname_hints(names)
+    if identities:
+        return 'Identidade anunciada por protocolo (confirmar tipo/modelo)'
+    if any('Candidato Android' in x or 'Possível ADB' in x for x in evidence):
+        return 'Candidato Android / box — não confirmado'
+    if any('Google Cast' in x or '_airplay.' in x for x in evidence):
+        return 'Receptor multimídia possível — não confirmado'
+    if hints:
+        return 'Fabricante sugerido pelo hostname: ' + ', '.join(hints) + ' (não confirmado)'
+    return 'Host sem identidade — tipo desconhecido'
+
+
+def enrich(ip, own, server):
+    names, status = local_ptr(ip, own)
+    statuses = {'mdns_unicast': status}
+    if server and not names:
+        names, status = local_ptr(ip, own, server)
+        statuses['dns_local'] = status
+    return names, statuses
+
+
+def export_results(results, metadata):
+    devices = []
+    for ip, identities, evidence, names in results:
+        devices.append({'ip':ip, 'identities':[dict(zip(('protocol','brand','model','version','platform'), row), diagnosis=compatibility(*row[1:])) for row in identities],
+                        'evidence':evidence, 'hostnames':names, 'classification':classify(identities,evidence,names)})
+    return dict(metadata, schema='smartinstaller.scan.v1', version='0.9', devices=devices)
+
+
 def probe(ip, locations=(), services=(), own=None, detailed=False):
     ip = str(ip)
     stats, evidence, identities = Counter(), set(), []
@@ -409,10 +499,11 @@ class Tee:
 
 def main():
     parser = argparse.ArgumentParser(description='SmartInstaller: descoberta na rede privada autorizada')
-    parser.add_argument('--version', action='version', version='SmartInstaller v0.8 LAB')
+    parser.add_argument('--version', action='version', version='SmartInstaller v0.9 LAB')
     parser.add_argument('--target', help='Consultar somente um IPv4 da faixa autorizada')
     parser.add_argument('--self-test', action='store_true')
     parser.add_argument('--shortcut-authorized', action='store_true', help='Modo Atalhos: executar somente apos confirmacao explicita da rede pelo tecnico')
+    parser.add_argument('--dns-server', help='DNS local autorizado na mesma faixa (opcional; pode encaminhar PTR)')
     parser.add_argument('--report', action='store_true', help='Salvar relatorio local sobrescrevendo o anterior')
     args = parser.parse_args()
     if args.report:
@@ -439,9 +530,20 @@ def execute(args):
         assert not echo_matches(reply, b'wrong', 1)
         assert not echo_matches(reply, token, 2)
         assert icmp_checksum(bytes.fromhex('0800000012340001')) == 0xe5ca
-        print('10 verificações de lógica aprovadas (sem rede).')
+        q = '11.1.168.192.in-addr.arpa'
+        target_name = dns_name('aiwa-tv.local')
+        answer = struct.pack('!6H', 42, 0x8400, 1, 1, 0, 0) + dns_name(q) + struct.pack('!HH', 12, 1) + b'\xc0\x0c' + struct.pack('!HHIH',12,1,10,len(target_name)) + target_name
+        assert ptr_answers(answer,42,q) == ['aiwa-tv.local']
+        assert not ptr_answers(answer,43,q)
+        assert not ptr_answers(answer[:-1],42,q)
+        assert hostname_hints(['aiwa-tv.local']) == ['AIWA']
+        assert hostname_hints(['notaiwa.local']) == []
+        assert 'não confirmado' in classify([],[],['aiwa-tv.local'])
+        assert 'desconhecido' in classify([],['ICMP respondeu'],[])
+        assert export_results([('192.168.1.11',[],['ICMP respondeu'],[])],{})['devices'][0]['ip']=='192.168.1.11'
+        print('18 verificações de lógica aprovadas (sem rede).')
         return
-    print('SmartInstaller v0.8 LAB — descoberta e diagnóstico (somente leitura)')
+    print('SmartInstaller v0.9 LAB — descoberta e diagnóstico (somente leitura)')
     print('Conecte-se à rede privada autorizada. Sem VPN durante o teste.')
     detected = wifi()
     if detected:
@@ -471,7 +573,17 @@ def execute(args):
                 raise ValueError('Alvo fora dos hosts autorizados.')
         except ValueError as exc:
             print('Alvo inválido:', exc); return
+    dns_server = None
+    if args.dns_server:
+        try:
+            dns_server = I.IPv4Address(args.dns_server)
+            if dns_server not in net or dns_server in (own, net.network_address, net.broadcast_address):
+                raise ValueError('DNS fora dos hosts locais autorizados.')
+        except ValueError as exc:
+            print('DNS inválido:', exc); return
     print('Faixa consultada:', net, '| alvo:', target or 'todos os hosts')
+    if dns_server:
+        print('DNS local opcional:', dns_server, '— consultas PTR podem ser encaminhadas pelo servidor.')
     if not args.shortcut_authorized and input('Possui autorização para esta faixa? Digite SIM: ').strip().upper() != 'SIM':
         print('Cancelado.')
         return
@@ -511,16 +623,33 @@ def execute(args):
                 stats['falha_' + type(exc).__name__] += 1
             if i % 20 == 0 or i == len(hosts):
                 print('Consultados: %d/%d' % (i, len(hosts)), flush=True)
+    print('\nConsultando nomes de rede dos endereços encontrados (UDP unicast)...', flush=True)
+    enriched = []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        pending = {pool.submit(enrich, ip, own, dns_server):(ip, ids, ev) for ip, ids, ev in results}
+        for job in as_completed(pending):
+            ip, ids, ev = pending[job]
+            try:
+                names, states = job.result()
+                for method, status in states.items():
+                    stats[method+'_'+status] += 1
+            except Exception:
+                names = []
+                stats['enriquecimento_falhou'] += 1
+            enriched.append((ip, ids, ev, names))
+    enriched.sort(key=lambda item: I.IPv4Address(item[0]))
     print('\n=== LISTA FINAL DE ENDEREÇOS COM RESPOSTA ===')
     if not results:
         print('Nenhum endereço com resposta reconhecida.')
-    for ip, identities, evidence in sorted(results, key=lambda item: I.IPv4Address(item[0])):
+    for ip, identities, evidence, names in enriched:
         print('IP:', ip)
         if identities:
             for row in identities:
                 print('  ' + ' | '.join(row))
         else:
             print('  Identidade desconhecida (não necessariamente TV)')
+        print('  Hostname:', ', '.join(names) or 'Não informado')
+        print('  Classificação:', classify(identities, evidence, names))
         print('  Evidências:', '; '.join(evidence) or 'Identidade via protocolo')
     print('=== FIM DA LISTA ===')
     print('\nEndereços com identidade ou anúncio via API/UPnP/SSDP:', sum(bool(x[1]) for x in results))
@@ -530,6 +659,15 @@ def execute(args):
     print('Recusas TCP isoladas ficam no resumo. UPnP/mDNS e portas abertas não garantem que seja TV ou box.')
     print('Ausência de resposta não prova ausência da TV nem incompatibilidade. Nenhum dado foi enviado pelo scanner.')
     if args.report:
+        output = Path(__file__).resolve().with_name('smartinstaller-results.json')
+        payload = export_results(enriched, {'created_at':datetime.now().isoformat(timespec='seconds'), 'consulted':len(hosts), 'icmp_hosts':stats.get('icmp_respondeu',0), 'ssdp':dict(ss), 'mdns':dict(ms), 'stats':dict(stats)})
+        try:
+            tmp = output.with_suffix('.json.tmp')
+            tmp.write_text(json.dumps(payload,ensure_ascii=False,indent=2),encoding='utf-8')
+            tmp.replace(output)
+            print('Resultados para interface: smartinstaller-results.json (local; não compartilhar dados brutos).')
+        except OSError as exc:
+            print('Falha ao salvar JSON:', error_kind(exc))
         print('Relatorio local: smartinstaller-report.txt (sobrescrito a cada execucao). Nao compartilhe IPs ou identificadores do cliente.')
 
 
