@@ -15,7 +15,7 @@ from pathlib import Path
 PACKAGE = "br.com.skymais"
 STORE = "https://play.google.com/store/apps/details?id=" + PACKAGE
 ACTIVATION = "https://www.skymais.com.br/ativar"
-API_RELEASE = {23:"6",24:"7",25:"7.1",26:"8",27:"8.1",28:"9",29:"10",30:"11",31:"12",32:"12",33:"13",34:"14",35:"15",36:"16",37:"17"}
+API_RELEASE = {23:"6",24:"7.0",25:"7.1",26:"8.0",27:"8.1",28:"9",29:"10",30:"11",31:"12",32:"12",33:"13",34:"14",35:"15",36:"16",37:"17"}
 PROPS = {
     "manufacturer":"ro.product.manufacturer", "model":"ro.product.model",
     "release":"ro.build.version.release", "sdk":"ro.build.version.sdk",
@@ -49,7 +49,7 @@ def flags(info):
         sdk = None
     expected = API_RELEASE.get(sdk)
     release = str(info.get("release",""))
-    if expected and release and not (release == expected or release.startswith(expected+".")):
+    if expected and release and not (release == expected or release.startswith(expected+".") or (sdk == 32 and release == "12L")):
         out.append("Versão Android diverge do SDK informado.")
     if sdk is None:
         out.append("SDK não confirmado.")
