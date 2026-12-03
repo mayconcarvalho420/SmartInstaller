@@ -24,14 +24,14 @@ async function distribution(){
 distribution();
 if($('choose')){
  const O=SmartOps, labels={android:'Android / Google TV / Box',tizen:'Samsung Tizen',webos:'LG webOS',roku:'Roku TV',fire:'Fire TV',saphi:'Philips SAPHI',other:'Outro sistema',unknown:'Não sei'};
- let platform='',cases=[],catalogReady=false,outcome='',saved=false,route=null,revision=0;
+ let platform='',cases=[],catalogReady=false,outcome='',saved=false,route=null;
  const show=(id,v=true)=>$(id).hidden=!v;
  const message=t=>$('message').textContent=t;
  const field=()=>({brand:$('brand').value,model:$('model').value.trim(),firmware:$('firmware').value.trim(),firmwareStatus:$('cert').value,platform});
  function validate(){$('start').disabled=!$('brand').value||!platform;}
  function selectPlatform(k){platform=k;for(const b of $('platforms').children)b.setAttribute('aria-pressed',String(b.dataset.platform===k));validate()}
  for(const [k,label] of Object.entries(labels)){const b=document.createElement('button');b.type='button';b.textContent=label;b.dataset.platform=k;b.setAttribute('aria-pressed','false');b.onclick=()=>selectPlatform(k);$('platforms').append(b)}
- $('brand').onchange=()=>{selectPlatform('');validate()};
+ $('brand').onchange=()=>{$('model').value='';$('firmware').value='';selectPlatform('');validate()};
  function blocked(d){return O.blocked(d,cases)}
  function updateButtons(){const auth=$('authorized').checked;$('success').disabled=!auth||!route?.allow||saved;$('pending').disabled=!auth||saved;}
  function renderRoute(){
@@ -41,12 +41,12 @@ if($('choose')){
  $('steps').replaceChildren();for(const t of route.steps){const li=document.createElement('li');li.textContent=t;$('steps').append(li)}
  $('links').replaceChildren();
  if(platform==='android'&&!blockedCase){const a=document.createElement('a');a.href='https://play.google.com/store/apps/details?id=br.com.skymais';a.textContent='Consultar SKY+ no Google Play (neste aparelho)';a.target='_blank';a.rel='noopener';a.className='button';$('links').append(a)}
- show('fallback',platform==='android'&&!blockedCase);updateButtons();
+ show('fallback',platform==='android');updateButtons();
  }
- $('start').onclick=()=>{if($('start').disabled)return;revision++;saved=false;outcome='';$('cert').value='unknown';$('authorized').checked=false;show('choose',false);show('procedure');show('record',false);renderRoute();message('');window.scrollTo(0,0)};
+ $('start').onclick=()=>{if($('start').disabled)return;saved=false;outcome='';$('cert').value='unknown';$('authorized').checked=false;show('choose',false);show('procedure');show('record',false);renderRoute();message('');window.scrollTo(0,0)};
  $('cert').onchange=()=>{renderRoute();if(blocked(field()))message('Firmware não certificado. Não prossiga com instalação externa.')};
  $('authorized').onchange=updateButtons;
- $('back').onclick=()=>{revision++;show('choose');show('procedure',false);show('record',false);$('authorized').checked=false;message('')};
+ $('back').onclick=()=>{show('choose');show('procedure',false);show('record',false);$('authorized').checked=false;message('')};
  $('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('tvurl').textContent);message('Endereço copiado. Digite no Downloader da TV.')}catch(e){message('Copie manualmente o endereço exibido.')}};
  function record(status){if(saved||!$('authorized').checked||status==='installed'&&(!route?.allow||!confirm('Confirma que o SKY+ foi instalado na TV correta e abriu normalmente?')))return;outcome=status;show('reasonlabel',status==='pending');$('recordtitle').textContent=status==='installed'?'Instalação concluída':'Registrar pendência';show('procedure',false);show('record');$('record').scrollIntoView();message('')}
  $('success').onclick=()=>record('installed');$('pending').onclick=()=>record('pending');
