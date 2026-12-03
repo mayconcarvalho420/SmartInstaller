@@ -1,0 +1,9 @@
+{
+  "schema": "smartinstaller.download.v1",
+  "version": "0.15",
+  "app": "SKY+",
+  "status": "pending",
+  "package": null,
+  "downloader_code": null,
+  "note": "Aguardando pacote oficial para Android TV, autorização de distribuição e homologação em equipamento certificado. Nenhum APK disponível."
+}
